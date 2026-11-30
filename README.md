@@ -41,7 +41,7 @@ node cli.mjs read \
   --month "$OWNER_MONTH" \
   --resolution 1h \
   --store github \
-  --repository stelis-dev/robinhood-stock-token-index
+  --repository zktx-mcp/robinhood-token-index
 ```
 
 The caller's clock does not determine an owner month. The selected base-state
@@ -69,7 +69,7 @@ To verify every selected logical file in the complete public root instead:
 ```bash
 node cli.mjs verify \
   --store github \
-  --repository stelis-dev/robinhood-stock-token-index
+  --repository zktx-mcp/robinhood-token-index
 ```
 
 Both commands print one JSON result:
@@ -147,7 +147,7 @@ Collect to GitHub Releases:
 GITHUB_TOKEN='...' \
 node cli.mjs collect \
   --store github \
-  --repository stelis-dev/robinhood-stock-token-index
+  --repository zktx-mcp/robinhood-token-index
 ```
 
 Run at most one mutating `collect` or `repair` operation at a time for the same
@@ -485,8 +485,8 @@ invalidate that root or its complete referenced assets.
 
 The public catalog Release and its unauthenticated API endpoint are:
 
-- [market-data-catalog Release](https://github.com/stelis-dev/robinhood-stock-token-index/releases/tag/market-data-catalog)
-- [market-data-catalog API](https://api.github.com/repos/stelis-dev/robinhood-stock-token-index/releases/tags/market-data-catalog)
+- [market-data-catalog Release](https://github.com/zktx-mcp/robinhood-token-index/releases/tag/market-data-catalog)
+- [market-data-catalog API](https://api.github.com/repos/zktx-mcp/robinhood-token-index/releases/tags/market-data-catalog)
 
 Keep one root fixed for an entire multi-file read:
 

@@ -216,23 +216,36 @@ async function fixedFinalizedBlock(rpc, fixed, numericChainId) {
   return fixed;
 }
 
-async function resolveBoundary(rpc, timestamp, minimumBlock, finalized, blockIdentities) {
+async function resolveBoundary(rpc, timestamp, minimumBlock, finalized, blockIdentities, boundaryHeaders, upperBlockHint) {
   const timestampSeconds = parseUtcInstantSeconds(timestamp, "Shared range boundary", true);
   if (timestampSeconds > finalized.timestampSeconds) {
     throw new TypeError("Shared range boundary exceeds the fixed finalized block.");
   }
+  let upper = finalized;
+  let lower;
+  for (const header of boundaryHeaders) {
+    if (header.number < minimumBlock) continue;
+    if (header.timestampSeconds < timestampSeconds) {
+      if (lower === undefined || header.number > lower.number) lower = header;
+    } else if (header.number < upper.number) {
+      upper = header;
+    }
+  }
+  if (lower !== undefined && lower.number >= upper.number) {
+    throw rejectRpc("response_result_invalid", rpcMethods.getBlockByNumber);
+  }
   const number = await rpc.findFirstBlockAtOrAfterTimestamp(
     timestampSeconds,
     minimumBlock,
-    finalized.number,
-    { maximumBlockHeader: finalized },
+    upper.number,
+    { lowerBlockHeader: lower, maximumBlockHeader: upper, upperBlockHint },
   );
-  if (number > finalized.number) {
+  if (number > upper.number) {
     throw new RpcEndpointUnavailableError("required_resource_unavailable", {
       rpcMethod: rpcMethods.getBlockByNumber,
     });
   }
-  const block = number === finalized.number ? finalized : await rpc.getBlock(number);
+  const block = number === upper.number ? upper : await rpc.getBlock(number);
   const previous = number === 0n ? null : await rpc.getBlock(number - 1n);
   admitBlockIdentity(block, blockIdentities);
   if (previous !== null) admitBlockIdentity(previous, blockIdentities);
@@ -243,6 +256,7 @@ async function resolveBoundary(rpc, timestamp, minimumBlock, finalized, blockIde
   ) {
     throw rejectRpc("response_result_invalid", rpcMethods.getBlockByNumber);
   }
+  boundaryHeaders.add(block);
   return Object.freeze({
     block: Object.freeze({ ...block }),
     blockNumber: number.toString(),
@@ -308,45 +322,47 @@ async function prepareEndpoint({ rpc, configuration, state, repair, fixedFinaliz
     "Shared collection target",
   );
   const minimumBlock = minimumSearchBlock(state);
+  const boundaryHeaders = new Set();
   const targetBoundary = await resolveBoundary(
     rpc,
     targetTimestamp,
     minimumBlock,
     finalized,
     blockIdentities,
+    boundaryHeaders,
   );
   const target = Object.freeze({ blockNumber: targetBoundary.blockNumber, timestamp: targetTimestamp });
   const plan = planSharedCollectionPhase({ configuration, state, target, repair });
   const boundaries = new Map([[targetTimestamp, targetBoundary]]);
-  const rangeBoundaryTimestamps = plan.phase === "repair"
-    ? []
-    : new Set(plan.ranges.flatMap((range) => [range.fromTimestamp, range.untilTimestamp]));
-  for (const timestamp of rangeBoundaryTimestamps) {
-    if (!boundaries.has(timestamp)) {
-      boundaries.set(
-        timestamp,
-        await resolveBoundary(rpc, timestamp, minimumBlock, finalized, blockIdentities),
-      );
-    }
-  }
-  const partial = { boundaries, finalized, minimumBlock, plan, target };
-  const ownedBlocks = new Map();
+  const workBoundaryTimestamps = new Set();
   for (const work of plan.work) {
     for (const side of ["from", "until"]) {
       const timestamp = side === "from" ? work.fromTimestamp : work.untilTimestamp;
-      const number = BigInt(workBoundaryBlock(work, side, partial, state));
-      const resolved = plan.phase === "repair"
-        ? addBoundary(boundaries, await verifyExactBoundary(
-          rpc,
-          { blockNumber: number.toString(), timestamp },
-          finalized,
-          blockIdentities,
-        ))
-        : boundaries.get(timestamp);
-      if (resolved === undefined || resolved.blockNumber !== number.toString()) {
-        throw rejectRpc("response_result_invalid", rpcMethods.getBlockByNumber);
+      workBoundaryTimestamps.add(timestamp);
+      const blockNumber = recordedWorkBoundaryBlock(work, side, target, state);
+      if (blockNumber === undefined) continue;
+      const known = boundaries.get(timestamp);
+      if (known !== undefined) {
+        if (known.blockNumber !== blockNumber) {
+          throw rejectRpc("response_result_invalid", rpcMethods.getBlockByNumber);
+        }
+        continue;
       }
-      ownedBlocks.set(number.toString(), resolved.block);
+      const boundary = await verifyExactBoundary(rpc, { blockNumber, timestamp }, finalized, blockIdentities);
+      boundaries.set(timestamp, boundary);
+      boundaryHeaders.add(boundary.block);
+    }
+  }
+  for (const timestamp of workBoundaryTimestamps) {
+    if (!boundaries.has(timestamp)) {
+      boundaries.set(timestamp, await resolveBoundary(
+        rpc,
+        timestamp,
+        minimumBlock,
+        finalized,
+        blockIdentities,
+        boundaryHeaders,
+      ));
     }
   }
   const newSources = [];
@@ -364,13 +380,18 @@ async function prepareEndpoint({ rpc, configuration, state, repair, fixedFinaliz
         ) / minuteSeconds) * minuteSeconds,
         "start anchor minute",
       );
-      sourceFrom = addBoundary(boundaries, await resolveBoundary(
-        rpc,
-        timestamp,
-        0n,
-        finalized,
-        blockIdentities,
-      ));
+      sourceFrom = boundaries.get(timestamp);
+      if (sourceFrom === undefined) {
+        sourceFrom = addBoundary(boundaries, await resolveBoundary(
+          rpc,
+          timestamp,
+          0n,
+          finalized,
+          blockIdentities,
+          boundaryHeaders,
+          BigInt(configuredBase.startAnchor.blockNumber),
+        ));
+      }
       const until = boundaries.get(work.untilTimestamp);
       if (until === undefined) {
         throw rejectRpc("response_result_invalid", rpcMethods.getBlockByNumber);
@@ -400,20 +421,20 @@ async function prepareEndpoint({ rpc, configuration, state, repair, fixedFinaliz
   return Object.freeze({
     blockIdentities,
     boundaries,
+    boundaryHeaders,
     finalized,
     minimumBlock,
     newSources: Object.freeze(newSources),
-    ownedBlocks,
     plan,
     target,
   });
 }
 
-function workBoundaryBlock(work, side, prepared, state) {
+function recordedWorkBoundaryBlock(work, side, target, state) {
   const timestamp = side === "from" ? work.fromTimestamp : work.untilTimestamp;
   const explicit = side === "from" ? work.fromBlock : work.untilBlock;
   if (explicit !== undefined) return explicit;
-  if (timestamp === prepared.target.timestamp) return prepared.target.blockNumber;
+  if (timestamp === target.timestamp) return target.blockNumber;
   if (state !== null && timestamp === state.currentUntil.timestamp) {
     return state.currentUntil.blockNumber;
   }
@@ -423,7 +444,6 @@ function workBoundaryBlock(work, side, prepared, state) {
       if (timestamp === candidate.timestamp) return candidate.blockNumber;
     }
   }
-  return prepared.boundaries.get(timestamp).blockNumber;
 }
 
 function exactRanges(prepared) {
@@ -446,24 +466,17 @@ function exactRanges(prepared) {
   })));
 }
 
-function preparedWork(prepared, state) {
+function preparedWork(prepared) {
   return Object.freeze(prepared.plan.work.map((work) => Object.freeze({
     ...work,
-    fromBlock: workBoundaryBlock(work, "from", prepared, state),
-    untilBlock: workBoundaryBlock(work, "until", prepared, state),
+    fromBlock: prepared.boundaries.get(work.fromTimestamp).blockNumber,
+    untilBlock: prepared.boundaries.get(work.untilTimestamp).blockNumber,
   })));
 }
 
 function preparedPhaseOutput(admitted, prepared, state) {
   const boundaryBlocks = new Map();
   for (const boundary of prepared.boundaries.values()) {
-    boundaryBlocks.set(boundary.block.number.toString(), boundary.block);
-  }
-  for (const block of prepared.ownedBlocks.values()) {
-    boundaryBlocks.set(block.number.toString(), block);
-  }
-  for (const source of prepared.newSources) {
-    const boundary = prepared.boundaries.get(source.sourceFrom.timestamp);
     boundaryBlocks.set(boundary.block.number.toString(), boundary.block);
   }
   return deepFreeze({
@@ -477,7 +490,7 @@ function preparedPhaseOutput(admitted, prepared, state) {
     priorStateSha256: sha256Hex(canonicalBytes(state)),
     ranges: exactRanges(prepared),
     target: prepared.target,
-    work: preparedWork(prepared, state),
+    work: preparedWork(prepared),
   });
 }
 
@@ -683,7 +696,7 @@ async function collectPrepared({
       maximumBuckets: sharedCollectionSliceSeconds / minuteSeconds,
     }));
   }
-  for (const work of preparedWork(prepared, state)) {
+  for (const work of preparedWork(prepared)) {
     if (workByPoolId.has(work.poolId)) {
       throw new TypeError("One PoolId has more than one work range in one durable phase.");
     }
@@ -716,6 +729,7 @@ async function collectPrepared({
           prepared.minimumBlock,
           prepared.finalized,
           prepared.blockIdentities,
+          prepared.boundaryHeaders,
         )
       ).blockNumber,
       signal,

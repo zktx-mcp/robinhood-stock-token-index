@@ -21,7 +21,7 @@ export const robinhoodProfile = defineIndexProfile({
   primaryRpcUrl: "https://rpc.mainnet.chain.robinhood.com",
   quoteAddress: "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
   quoteDecimals: 6,
-  userAgent: "robinhood-stock-token-index",
+  userAgent: "robinhood-token-index",
 });
 
 export const ethereumRegistry = new URL("./fixtures/ethereum-market-data.json", import.meta.url);

@@ -461,7 +461,11 @@ export class RpcClient {
     }]);
   }
 
-  async findFirstBlockAtOrAfterTimestamp(timestamp, minimumBlock, maximumBlock, { maximumBlockHeader } = {}) {
+  async findFirstBlockAtOrAfterTimestamp(timestamp, minimumBlock, maximumBlock, {
+    lowerBlockHeader,
+    maximumBlockHeader,
+    upperBlockHint,
+  } = {}) {
     validateUnixTimestampSeconds(timestamp, "Block search timestamp");
     if (typeof minimumBlock !== "bigint" || typeof maximumBlock !== "bigint") {
       throw new Error("Block search bounds are invalid.");
@@ -469,18 +473,81 @@ export class RpcClient {
     let low = minimumBlock;
     let high = maximumBlock;
     if (low < 0n || low > high) throw new Error("Block search bounds are invalid.");
-    const target = timestamp;
-    const highBlock = maximumBlockHeader === undefined
+    if (upperBlockHint !== undefined && typeof upperBlockHint !== "bigint") {
+      throw new Error("Block search hint is invalid.");
+    }
+    let upper = maximumBlockHeader === undefined
       ? await this.getBlock(high)
       : validateAdmittedBlock(maximumBlockHeader, "Block search upper-bound header");
-    if (highBlock.number !== high) throw new Error("Block search header does not match its upper bound.");
-    if (highBlock.timestampSeconds < target) return high + 1n;
+    if (upper.number !== high) throw new Error("Block search header does not match its upper bound.");
+    if (upper.timestampSeconds < timestamp) return high + 1n;
+
+    let lower;
+    if (lowerBlockHeader !== undefined) {
+      lower = validateAdmittedBlock(lowerBlockHeader, "Block search lower-bound header");
+      if (lower.number < low || lower.number >= high || lower.timestampSeconds >= timestamp) {
+        throw new Error("Block search lower-bound header does not precede its target.");
+      }
+      low = lower.number + 1n;
+    }
+
+    let pruned;
+    const probe = async (number) => {
+      try {
+        const block = await this.getBlock(number);
+        if (pruned?.number === number) pruned = undefined;
+        return block;
+      } catch (error) {
+        if (!(error instanceof RpcEndpointUnavailableError)
+          || error.rpcMethod !== rpcMethods.getBlockByNumber || error.rpcCode !== 4444) throw error;
+        pruned = { number, error };
+        return null;
+      }
+    };
+
+    if (upperBlockHint !== undefined && upperBlockHint >= low && upperBlockHint < high) {
+      const hint = await probe(upperBlockHint);
+      if (hint !== null) {
+        if (hint.timestampSeconds < timestamp) {
+          lower = hint;
+          low = hint.number + 1n;
+        } else {
+          upper = hint;
+          high = hint.number;
+        }
+      }
+    }
+
+    if (lower !== undefined && timestamp - lower.timestampSeconds < upper.timestampSeconds - timestamp) {
+      for (let distance = 1n; lower.number + distance < high; distance <<= 1n) {
+        const number = lower.number + distance;
+        const block = await probe(number);
+        if (block === null) break;
+        if (block.timestampSeconds >= timestamp) {
+          high = number;
+          break;
+        }
+        low = number + 1n;
+      }
+    } else {
+      for (let distance = 1n; low < high; distance <<= 1n) {
+        const number = upper.number - distance < low ? low : upper.number - distance;
+        const block = await probe(number);
+        if (block === null || block.timestampSeconds < timestamp) {
+          low = number + 1n;
+          break;
+        }
+        high = number;
+      }
+    }
     while (low < high) {
       const middle = (low + high) >> 1n;
-      const block = await this.getBlock(middle);
-      if (block.timestampSeconds < target) low = middle + 1n;
+      const block = await probe(middle);
+      if (block === null || block.timestampSeconds < timestamp) low = middle + 1n;
       else high = middle;
     }
+    // A pruned probe narrows the search but cannot prove the required predecessor.
+    if (pruned?.number === low - 1n) throw pruned.error;
     return low;
   }
 }
