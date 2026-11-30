@@ -133,6 +133,7 @@ export function validateRecordedCoverageProvenance(recordedCoverage, poolPeriods
 }
 
 export function validateSelectionStateProjection({ baseStates, configuration, root }) {
+  const { format } = configuration.profile;
   const projection = validateSharedCollectionState({
     baseCurrencies: Object.fromEntries(Object.entries(baseStates).map(([address, state]) => [address, {
       decimals: state.decimals,
@@ -141,8 +142,8 @@ export function validateSelectionStateProjection({ baseStates, configuration, ro
     }])),
     currentUntil: root.currentUntil,
     poolManager: root.poolManager,
-    usdgAddress: root.usdgAddress,
-    usdgDecimals: root.usdgDecimals,
+    quoteAddress: root[format.quoteAddressKey],
+    quoteDecimals: root[format.quoteDecimalsKey],
   }, configuration);
   const retentionLowerBound = subtractUtcCalendarMonths(root.currentUntil.timestamp, 12);
   for (const state of Object.values(projection.baseCurrencies)) {

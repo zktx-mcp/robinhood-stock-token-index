@@ -213,6 +213,7 @@ export class GitHubReleaseStore {
   #wait;
   #now;
   #minimumMutationIntervalMilliseconds;
+  #userAgent;
   #nextMutationAt = 0;
 
   constructor({
@@ -223,10 +224,12 @@ export class GitHubReleaseStore {
     fetchImplementation = fetch,
     nowImplementation = Date.now,
     signal,
+    userAgent,
     waitImplementation = (milliseconds, waitSignal) => wait(milliseconds, undefined, { signal: waitSignal }),
   }) {
     if (typeof repository !== "string" || !repositoryPattern.test(repository)) throw new Error("GitHub repository identity is invalid.");
     if (token !== undefined && (typeof token !== "string" || token.length === 0)) throw new Error("GitHub token is invalid.");
+    if (typeof userAgent !== "string" || !/^[a-z0-9][a-z0-9-]*$/u.test(userAgent)) throw new Error("GitHub user agent is invalid.");
     if (!Number.isSafeInteger(maximumArtifactBytes) || maximumArtifactBytes <= 0) throw new Error("Maximum artifact bytes is invalid.");
     if (!Number.isSafeInteger(minimumMutationIntervalMilliseconds) || minimumMutationIntervalMilliseconds < 0) {
       throw new Error("GitHub mutation interval is invalid.");
@@ -237,6 +240,7 @@ export class GitHubReleaseStore {
     this.#token = token;
     this.#maximumArtifactBytes = maximumArtifactBytes;
     this.#minimumMutationIntervalMilliseconds = minimumMutationIntervalMilliseconds;
+    this.#userAgent = userAgent;
     this.#wait = waitImplementation;
     this.#now = nowImplementation;
     this.fetch = fetchImplementation;
@@ -349,7 +353,7 @@ export class GitHubReleaseStore {
     if (!githubOperations.has(operation)) throw new Error("GitHub API operation classification is required.");
     const headers = {
       accept,
-      "user-agent": "robinhood-stock-token-index",
+      "user-agent": this.#userAgent,
       "x-github-api-version": githubApiVersion,
     };
     if (this.#token !== undefined) headers.authorization = `Bearer ${this.#token}`;
@@ -386,7 +390,7 @@ export class GitHubReleaseStore {
           accept: "application/vnd.github+json",
           authorization: `Bearer ${this.#token}`,
           "content-type": "application/octet-stream",
-          "user-agent": "robinhood-stock-token-index",
+          "user-agent": this.#userAgent,
           "x-github-api-version": githubApiVersion,
         },
       },
@@ -404,7 +408,7 @@ export class GitHubReleaseStore {
       const response = await this.#fetchResponse(publicAssetUrl(this.repository, tag, name), "download_public", {
         headers: {
           accept: "application/octet-stream",
-          "user-agent": "robinhood-stock-token-index",
+          "user-agent": this.#userAgent,
         },
       });
       if (!response.ok) {
@@ -428,7 +432,7 @@ export class GitHubReleaseStore {
             accept: "application/octet-stream",
             "accept-encoding": "identity",
             range: `bytes=${range.from}-${range.until - 1}`,
-            "user-agent": "robinhood-stock-token-index",
+            "user-agent": this.#userAgent,
           },
           redirect: "manual",
         });

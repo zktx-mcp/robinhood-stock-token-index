@@ -63,6 +63,7 @@ test("GitHub market-data Range reads retain the exact range across redirects and
   const identity = dataIdentity(bytes);
   const github = new FakeGitHub();
   const writer = new GitHubReleaseStore({
+    userAgent: "robinhood-stock-token-index",
     fetchImplementation: github.fetch,
     maximumArtifactBytes: 1_000_000,
     repository: "owner/index",
@@ -73,6 +74,7 @@ test("GitHub market-data Range reads retain the exact range across redirects and
   const ranges = [];
   const encodings = [];
   const reader = new GitHubReleaseStore({
+    userAgent: "robinhood-stock-token-index",
     fetchImplementation: async (target, init = {}) => {
       const url = new URL(target);
       if (url.hostname === "github.com") {
@@ -98,6 +100,7 @@ test("GitHub market-data Range reads retain the exact range across redirects and
   assert.deepEqual(encodings, ["identity", "identity"]);
 
   const ignored = new GitHubReleaseStore({
+    userAgent: "robinhood-stock-token-index",
     fetchImplementation: async (target, init = {}) => (
       new URL(target).hostname === "github.com" ? new Response(bytes) : github.fetch(target, init)
     ),
@@ -112,6 +115,7 @@ test("GitHub market-data Range reads retain the exact range across redirects and
   );
 
   const contradictory = new GitHubReleaseStore({
+    userAgent: "robinhood-stock-token-index",
     fetchImplementation: async (target, init = {}) => (
       new URL(target).hostname === "github.com"
         ? new Response(bytes.subarray(12, 18), { status: 206, headers: { "content-range": `bytes 11-16/${bytes.byteLength}` } })
@@ -126,6 +130,7 @@ test("GitHub market-data Range reads retain the exact range across redirects and
   );
 
   const contradictoryLength = new GitHubReleaseStore({
+    userAgent: "robinhood-stock-token-index",
     fetchImplementation: async (target, init = {}) => (
       new URL(target).hostname === "github.com"
         ? new Response(bytes.subarray(12, 18), {
@@ -146,6 +151,7 @@ test("GitHub market-data Range reads retain the exact range across redirects and
   );
 
   const invalidRedirect = new GitHubReleaseStore({
+    userAgent: "robinhood-stock-token-index",
     fetchImplementation: async (target, init = {}) => (
       new URL(target).hostname === "github.com"
         ? new Response(null, { status: 302, headers: { location: "https://[" } })
@@ -165,6 +171,7 @@ test("GitHub market-data Range reads retain the exact range across redirects and
 test("GitHub retry waits share one cumulative delay budget", async () => {
   const waits = [];
   const store = new GitHubReleaseStore({
+    userAgent: "robinhood-stock-token-index",
     fetchImplementation: async () => new Response(null, {
       status: 429,
       headers: { "retry-after": "60" },
@@ -186,6 +193,7 @@ test("an uncertain market-data upload is reconciled without a duplicate mutation
   const github = new FakeGitHub();
   let responseLost = false;
   const store = new GitHubReleaseStore({
+    userAgent: "robinhood-stock-token-index",
     fetchImplementation: async (target, init = {}) => {
       if (!responseLost && init.method === "POST" && new URL(target).hostname === "uploads.github.com") {
         const response = await github.fetch(target, init);
@@ -209,6 +217,7 @@ test("an uncertain market-data upload is reconciled without a duplicate mutation
 test("GitHub storage normalizes every admitted unfinished upload state", async () => {
   const releaseTag = "market-data-index-s1";
   const storeForState = (providerState) => new GitHubReleaseStore({
+    userAgent: "robinhood-stock-token-index",
     fetchImplementation: async (target) => {
       const url = new URL(target);
       if (url.pathname.includes("/releases/tags/")) {
@@ -247,6 +256,7 @@ test("a non-empty unfinished upload is removed before the same asset is retried"
   const github = new FakeGitHub();
   let leaveIncompleteUpload = true;
   const store = new GitHubReleaseStore({
+    userAgent: "robinhood-stock-token-index",
     fetchImplementation: async (target, init = {}) => {
       if (leaveIncompleteUpload && init.method === "POST" && new URL(target).hostname === "uploads.github.com") {
         const response = await github.fetch(target, init);
@@ -276,6 +286,7 @@ test("exact market-data deletion rejects contradictory remote identity", async (
   const identity = dataIdentity(bytes);
   const github = new FakeGitHub();
   const writer = new GitHubReleaseStore({
+    userAgent: "robinhood-stock-token-index",
     fetchImplementation: github.fetch,
     maximumArtifactBytes: 1_000_000,
     repository: "owner/index",
@@ -284,6 +295,7 @@ test("exact market-data deletion rejects contradictory remote identity", async (
   await writer.writeMarketDataAsset(identity, bytes);
   github.releases.get(identity.releaseTag).assets.get(identity.assetName).digest = `sha256:${"0".repeat(64)}`;
   const restarted = new GitHubReleaseStore({
+    userAgent: "robinhood-stock-token-index",
     fetchImplementation: github.fetch,
     maximumArtifactBytes: 1_000_000,
     repository: "owner/index",
@@ -297,6 +309,7 @@ test("GitHub storage rejects a draft Release before writing an asset", async () 
   const bytes = Buffer.from("packed-market-data");
   const identity = dataIdentity(bytes);
   const store = new GitHubReleaseStore({
+    userAgent: "robinhood-stock-token-index",
     fetchImplementation: async () => jsonResponse({
       draft: true,
       id: 1,
@@ -318,6 +331,7 @@ test("GitHub storage cannot admit an immutable Release through creation reconcil
   let created = false;
   const requests = [];
   const store = new GitHubReleaseStore({
+    userAgent: "robinhood-stock-token-index",
     fetchImplementation: async (target, init = {}) => {
       const url = new URL(target);
       const method = init.method ?? "GET";
@@ -348,6 +362,7 @@ test("GitHub storage cannot delete from an immutable Release", async () => {
   const identity = dataIdentity(bytes);
   const methods = [];
   const store = new GitHubReleaseStore({
+    userAgent: "robinhood-stock-token-index",
     fetchImplementation: async (target, init = {}) => {
       const url = new URL(target);
       const method = init.method ?? "GET";
@@ -384,6 +399,7 @@ test("GitHub storage rejects invalid UTF-8 in a successful API response", async 
     Buffer.from('"}', "utf8"),
   ]);
   const store = new GitHubReleaseStore({
+    userAgent: "robinhood-stock-token-index",
     fetchImplementation: async () => new Response(bytes),
     maximumArtifactBytes: 1_000_000,
     repository: "owner/index",

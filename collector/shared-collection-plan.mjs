@@ -61,7 +61,7 @@ function boundary(value, label) {
   return Object.freeze({ ...value });
 }
 
-function initializeFact(value, label) {
+function startAnchorFact(value, label) {
   exactKeys(value, ["blockNumber", "timestamp"], label);
   decimalString(value.blockNumber, `${label}.blockNumber`);
   instant(value.timestamp, `${label}.timestamp`);
@@ -89,39 +89,39 @@ function configurationBases(configuration) {
     configuration === null
     || typeof configuration !== "object"
     || !Array.isArray(configuration.bases)
-    || typeof configuration.usdgAddress !== "string"
+    || typeof configuration.quoteAddress !== "string"
   ) {
     reject("Admitted market-data configuration is invalid.");
   }
   return new Map(configuration.bases.map((base) => [base.baseCurrencyAddress, base]));
 }
 
-function validatePoolFacts(value, { baseCurrencyAddress, usdgAddress, poolId, label }) {
-  exactKeys(value, ["historyFrom", "initialize", "poolKey", "sourceFrom"], label);
+function validatePoolFacts(value, { baseCurrencyAddress, quoteAddress, poolId, label }) {
+  exactKeys(value, ["historyFrom", "startAnchor", "poolKey", "sourceFrom"], label);
   const historyFrom = boundary(value.historyFrom, `${label}.historyFrom`);
-  const initialize = initializeFact(value.initialize, `${label}.initialize`);
+  const startAnchor = startAnchorFact(value.startAnchor, `${label}.startAnchor`);
   const sourceFrom = boundary(value.sourceFrom, `${label}.sourceFrom`);
   let poolKey;
   try {
     poolKey = admitPoolKey(value.poolKey, {
       baseCurrencyAddress,
       poolId,
-      quoteCurrencyAddress: usdgAddress,
+      quoteCurrencyAddress: quoteAddress,
     }).poolKey;
   } catch {
     reject(`${label}.poolKey is invalid.`);
   }
-  const initializeMinute = Math.floor(Date.parse(initialize.timestamp) / minuteMilliseconds) * minuteMilliseconds;
+  const startAnchorMinute = Math.floor(Date.parse(startAnchor.timestamp) / minuteMilliseconds) * minuteMilliseconds;
   if (
-    Date.parse(sourceFrom.timestamp) < initializeMinute
-    || Date.parse(sourceFrom.timestamp) > Date.parse(initialize.timestamp)
-      && BigInt(sourceFrom.blockNumber) <= BigInt(initialize.blockNumber)
+    Date.parse(sourceFrom.timestamp) < startAnchorMinute
+    || Date.parse(sourceFrom.timestamp) > Date.parse(startAnchor.timestamp)
+      && BigInt(sourceFrom.blockNumber) <= BigInt(startAnchor.blockNumber)
     || historyFrom.timestamp < sourceFrom.timestamp
     || BigInt(historyFrom.blockNumber) < BigInt(sourceFrom.blockNumber)
   ) {
     reject(`${label} boundaries are inverted.`);
   }
-  return Object.freeze({ historyFrom, initialize, poolKey, sourceFrom });
+  return Object.freeze({ historyFrom, startAnchor, poolKey, sourceFrom });
 }
 
 export function validateSharedCollectionState(value, configuration) {
@@ -129,13 +129,13 @@ export function validateSharedCollectionState(value, configuration) {
   if (value === null) return null;
   exactKeys(
     value,
-    ["baseCurrencies", "currentUntil", "poolManager", "usdgAddress", "usdgDecimals"],
+    ["baseCurrencies", "currentUntil", "poolManager", "quoteAddress", "quoteDecimals"],
     "Shared collection state",
   );
   if (
     value.poolManager !== configuration.poolManager
-    || value.usdgAddress !== configuration.usdgAddress
-    || value.usdgDecimals !== configuration.usdgDecimals
+    || value.quoteAddress !== configuration.quoteAddress
+    || value.quoteDecimals !== configuration.quoteDecimals
   ) {
     reject("Shared collection global market-data facts changed.");
   }
@@ -175,7 +175,7 @@ export function validateSharedCollectionState(value, configuration) {
       poolOwners.set(poolId, baseCurrencyAddress);
       pools[poolId] = validatePoolFacts(facts, {
         baseCurrencyAddress,
-        usdgAddress: configuration.usdgAddress,
+        quoteAddress: configuration.quoteAddress,
         poolId,
         label: `State base ${baseCurrencyAddress} pool ${poolId}`,
       });
@@ -183,7 +183,7 @@ export function validateSharedCollectionState(value, configuration) {
         configured.poolId === poolId
         && (
           canonicalJson(configured.poolKey) !== canonicalJson(pools[poolId].poolKey)
-          || canonicalJson(configured.initialize) !== canonicalJson(pools[poolId].initialize)
+          || canonicalJson(configured.startAnchor) !== canonicalJson(pools[poolId].startAnchor)
         )
       ) {
         reject(`State base ${baseCurrencyAddress} current PoolId facts changed.`);
@@ -219,8 +219,8 @@ export function validateSharedCollectionState(value, configuration) {
     if (
       lastPeriod.poolId !== configured.poolId
       && (
-        floorMinuteTimestamp(configured.initialize.timestamp) > currentUntil.timestamp
-        || BigInt(configured.initialize.blockNumber) > BigInt(currentUntil.blockNumber)
+        floorMinuteTimestamp(configured.startAnchor.timestamp) > currentUntil.timestamp
+        || BigInt(configured.startAnchor.blockNumber) > BigInt(currentUntil.blockNumber)
       )
     ) {
       reject(`Configured PoolId change for ${baseCurrencyAddress} begins after the current boundary.`);
@@ -246,8 +246,8 @@ export function validateSharedCollectionState(value, configuration) {
     baseCurrencies: Object.freeze(admittedBases),
     currentUntil,
     poolManager: value.poolManager,
-    usdgAddress: value.usdgAddress,
-    usdgDecimals: value.usdgDecimals,
+    quoteAddress: value.quoteAddress,
+    quoteDecimals: value.quoteDecimals,
   });
 }
 
@@ -323,7 +323,7 @@ function selectedHistoryWork(state, retentionLowerBound) {
       const untilTimestamp = facts.historyFrom.timestamp;
       const lowerTimestamp = maximumTimestamp(
         facts.sourceFrom.timestamp,
-        floorMinuteTimestamp(facts.initialize.timestamp),
+        floorMinuteTimestamp(facts.startAnchor.timestamp),
         retentionLowerBound,
       );
       if (untilTimestamp <= lowerTimestamp) continue;
@@ -441,17 +441,17 @@ export function planSharedCollectionPhase({ configuration, state: stateValue, ta
   const initialRetentionLowerBound = subtractUtcCalendarMonths(initialUntil, 12);
   for (const base of configuration.bases) {
     if (state?.baseCurrencies[base.baseCurrencyAddress] !== undefined) continue;
-    const initializeMinute = floorMinuteTimestamp(base.initialize.timestamp);
+    const startAnchorMinute = floorMinuteTimestamp(base.startAnchor.timestamp);
     if (
-      initializeMinute < target.timestamp
-      && BigInt(base.initialize.blockNumber) > BigInt(target.blockNumber)
+      startAnchorMinute < target.timestamp
+      && BigInt(base.startAnchor.blockNumber) > BigInt(target.blockNumber)
     ) {
-      reject(`Base currency ${base.baseCurrencyAddress} Initialize block exceeds its target.`);
+      reject(`Base currency ${base.baseCurrencyAddress} ${configuration.profile.format.anchorLabel} block exceeds its target.`);
     }
     const fromTimestamp = maximumTimestamp(
       new Date(initialUntilTime - maximumSliceMilliseconds).toISOString(),
       startOfUtcDay(new Date(initialUntilTime - 1).toISOString()),
-      initializeMinute,
+      startAnchorMinute,
       initialRetentionLowerBound,
     );
     addWork(work, {

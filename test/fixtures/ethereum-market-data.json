@@ -1,0 +1,24 @@
+{
+  "baseCurrencies": {
+    "0x0000000000000000000000000000000000000000": {
+      "decimals": 18,
+      "poolId": "0x21c67e77068de97969ba93d4aab21826d33ca12bb9f565d8496e8fda8a82ca27",
+      "poolKey": {
+        "currency0": "0x0000000000000000000000000000000000000000",
+        "currency1": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "fee": 500,
+        "hooks": "0x0000000000000000000000000000000000000000",
+        "tickSpacing": 10
+      },
+      "startAnchor": {
+        "blockNumber": "26521155",
+        "timestamp": "2026-11-29T13:17:11.000Z"
+      },
+      "symbol": "ETH"
+    }
+  },
+  "chainId": "eip155:1",
+  "poolManager": "0x000000000004444c5dc75cb358380d2e3de08a90",
+  "quoteAddress": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+  "quoteDecimals": 6
+}

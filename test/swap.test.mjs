@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { loadMarketDataConfiguration } from "../collector/market-data-configuration.mjs";
+import { loadRobinhoodFixtureConfiguration } from "./index-profiles.mjs";
 import { decodeSwapLog } from "../collector/swap.mjs";
 import { marketDataSwapLog } from "./market-data-fixtures.mjs";
 
 test("Swap admission separates event validity from executable price", async () => {
-  const { configuration } = await loadMarketDataConfiguration();
+  const { configuration } = await loadRobinhoodFixtureConfiguration();
   const base = configuration.bases.find((candidate) => candidate.baseCurrencyAddress === `0x${"0".repeat(40)}`);
   const blockNumber = 50_000_000n;
   const log = (amount0, amount1) => marketDataSwapLog({
@@ -21,7 +21,7 @@ test("Swap admission separates event validity from executable price", async () =
     baseIsCurrency0: base.baseIsCurrency0,
     poolId: base.poolId,
     poolManager: configuration.poolManager,
-    quoteDecimals: configuration.usdgDecimals,
+    quoteDecimals: configuration.quoteDecimals,
     swapTopic: configuration.swapTopic,
   };
 

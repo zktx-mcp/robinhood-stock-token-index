@@ -6,9 +6,9 @@ import test from "node:test";
 
 import { encodeArtifact } from "../collector/canonical.mjs";
 import {
-  decodeMarketDataConfiguration,
-  loadMarketDataConfiguration,
-} from "../collector/market-data-configuration.mjs";
+  decodeRobinhoodFixtureConfiguration,
+  loadRobinhoodFixtureConfiguration,
+} from "./index-profiles.mjs";
 import { derivePoolId } from "../collector/pool-key.mjs";
 import {
   applyBaseStateResult,
@@ -59,7 +59,7 @@ async function initialRecording({
   untilBlock = "50001000",
   untilTimestamp = "2026-08-27T00:15:00.000Z",
 } = {}) {
-  const admitted = admittedConfiguration ?? await loadMarketDataConfiguration();
+  const admitted = admittedConfiguration ?? await loadRobinhoodFixtureConfiguration();
   const { configuration } = admitted;
   const bases = configuration.bases.map((base) => result(
     base,
@@ -73,8 +73,8 @@ async function initialRecording({
     baseCurrencyAddress: base.baseCurrencyAddress,
     poolId: base.poolId,
     sourceFrom: {
-      blockNumber: (BigInt(base.initialize.blockNumber) - 1n).toString(),
-      timestamp: new Date(Math.floor(Date.parse(base.initialize.timestamp) / 60_000) * 60_000).toISOString(),
+      blockNumber: (BigInt(base.startAnchor.blockNumber) - 1n).toString(),
+      timestamp: new Date(Math.floor(Date.parse(base.startAnchor.timestamp) / 60_000) * 60_000).toISOString(),
     },
   }));
   const range = {
@@ -120,7 +120,7 @@ async function initialRecording({
 }
 
 test("one base result updates coverage, candles, and PoolId progress through one owner", async () => {
-  const { configuration } = await loadMarketDataConfiguration();
+  const { configuration } = await loadRobinhoodFixtureConfiguration();
   const base = configuration.bases[0];
   const initial = result(
     base,
@@ -132,8 +132,8 @@ test("one base result updates coverage, candles, and PoolId progress through one
     [marketDataCandle({ intervalStart: "2026-08-27T00:01:00.000Z", blockNumber: "50000100" })],
   );
   const sourceFrom = {
-    blockNumber: (BigInt(base.initialize.blockNumber) - 1n).toString(),
-    timestamp: new Date(Math.floor(Date.parse(base.initialize.timestamp) / 60_000) * 60_000).toISOString(),
+    blockNumber: (BigInt(base.startAnchor.blockNumber) - 1n).toString(),
+    timestamp: new Date(Math.floor(Date.parse(base.startAnchor.timestamp) / 60_000) * 60_000).toISOString(),
   };
   const initialState = applyBaseStateResult({ configuration, previousState: null, result: initial, sourceFrom });
   assert.deepEqual(validateBaseStateProgress(initialState, configuration), initialState);
@@ -191,7 +191,7 @@ test("one base result updates coverage, candles, and PoolId progress through one
 });
 
 test("a configured PoolId change preserves previous facts and starts at the selected current boundary", async () => {
-  const { configuration } = await loadMarketDataConfiguration();
+  const { configuration } = await loadRobinhoodFixtureConfiguration();
   const base = configuration.bases[0];
   const previousPoolKey = { ...base.poolKey, fee: base.poolKey.fee + 1 };
   const previousPoolId = derivePoolId(previousPoolKey);
@@ -211,7 +211,7 @@ test("a configured PoolId change preserves previous facts and starts at the sele
     pools: {
       [previousPoolId]: {
         historyFrom: previousFrom,
-        initialize: base.initialize,
+        startAnchor: base.startAnchor,
         poolKey: previousPoolKey,
         sourceFrom: previousFrom,
       },
@@ -757,7 +757,7 @@ test("a later shared phase replaces only its changed logical closure and advance
 });
 
 test("a backlog phase records newly configured bases at its common current coverage end", async () => {
-  const admittedConfiguration = await loadMarketDataConfiguration();
+  const admittedConfiguration = await loadRobinhoodFixtureConfiguration();
   const retainedAddresses = new Set(admittedConfiguration.configuration.bases.slice(0, 9).map((base) => (
     base.baseCurrencyAddress
   )));
@@ -765,7 +765,7 @@ test("a backlog phase records newly configured bases at its common current cover
   for (const address of Object.keys(previousValue.baseCurrencies)) {
     if (!retainedAddresses.has(address)) delete previousValue.baseCurrencies[address];
   }
-  const previousConfiguration = decodeMarketDataConfiguration(marketDataConfigurationBytes(previousValue));
+  const previousConfiguration = decodeRobinhoodFixtureConfiguration(marketDataConfigurationBytes(previousValue));
   const { recording: initial } = await initialRecording({ admittedConfiguration: previousConfiguration });
   const store = new DirectoryStore({
     maximumArtifactBytes: 10_000_000,
@@ -800,8 +800,8 @@ test("a backlog phase records newly configured bases at its common current cover
     baseCurrencyAddress: base.baseCurrencyAddress,
     poolId: base.poolId,
     sourceFrom: {
-      blockNumber: (BigInt(base.initialize.blockNumber) - 1n).toString(),
-      timestamp: new Date(Math.floor(Date.parse(base.initialize.timestamp) / 60_000) * 60_000).toISOString(),
+      blockNumber: (BigInt(base.startAnchor.blockNumber) - 1n).toString(),
+      timestamp: new Date(Math.floor(Date.parse(base.startAnchor.timestamp) / 60_000) * 60_000).toISOString(),
     },
   }));
   const range = {

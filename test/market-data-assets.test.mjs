@@ -14,7 +14,7 @@ import {
   baseResolutionLogicalId,
   baseStateLogicalId,
 } from "../collector/market-data-file-identity.mjs";
-import { loadMarketDataConfiguration } from "../collector/market-data-configuration.mjs";
+import { loadRobinhoodFixtureConfiguration } from "./index-profiles.mjs";
 import {
   createBaseResolutionFile,
   encodeMarketDataLogicalFile,
@@ -39,7 +39,7 @@ function member(logicalId, value) {
 }
 
 test("deterministic packing and monotonic asset membership preserve exact closure", async () => {
-  const { configuration } = await loadMarketDataConfiguration();
+  const { configuration } = await loadRobinhoodFixtureConfiguration();
   const address = configuration.bases[0].baseCurrencyAddress;
   const dayId = baseDayLogicalId(address, "2026-08-14");
   const resolutionId = baseResolutionLogicalId(address, "15m", "2026-08");
@@ -141,7 +141,7 @@ test("deterministic packing and monotonic asset membership preserve exact closur
 });
 
 test("root membership maps every selected base-state reference to one physical asset", async () => {
-  const admitted = await loadMarketDataConfiguration();
+  const admitted = await loadRobinhoodFixtureConfiguration();
   const base = admitted.configuration.bases[0];
   const stateId = baseStateLogicalId(base.baseCurrencyAddress);
   const packed = packLogicalMembers({
@@ -158,8 +158,8 @@ test("root membership maps every selected base-state reference to one physical a
     poolManager: admitted.configuration.poolManager,
     publicationSequence: 1,
     resolutions: candleResolutionCatalog,
-    usdgAddress: admitted.configuration.usdgAddress,
-    usdgDecimals: admitted.configuration.usdgDecimals,
+    usdgAddress: admitted.configuration.quoteAddress,
+    usdgDecimals: admitted.configuration.quoteDecimals,
   };
   assert.deepEqual(validateSelectedRoot(root, admitted.configuration), root);
 
@@ -190,7 +190,7 @@ test("root membership maps every selected base-state reference to one physical a
 });
 
 test("logical file encoding binds its address and period to its logical ID", async () => {
-  const { configuration } = await loadMarketDataConfiguration();
+  const { configuration } = await loadRobinhoodFixtureConfiguration();
   const base = configuration.bases[0];
   assert.throws(() => encodeMarketDataLogicalFile(
     baseDayLogicalId(base.baseCurrencyAddress, "2026-08-14"),
@@ -212,7 +212,7 @@ test("logical file encoding binds its address and period to its logical ID", asy
 });
 
 test("selected physical assets cannot exceed the fixed byte boundary", async () => {
-  const { configuration } = await loadMarketDataConfiguration();
+  const { configuration } = await loadRobinhoodFixtureConfiguration();
   const base = configuration.bases[0];
   const sha256 = "a".repeat(64);
   assert.throws(() => validateSelectedAssetEntry({

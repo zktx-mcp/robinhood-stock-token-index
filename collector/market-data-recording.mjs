@@ -25,7 +25,7 @@ import {
   validateBaseStateProgress,
   validateCoverageSequence,
   validatePublicationRecord,
-  validateSelectedRoot,
+  createSelectedRoot,
 } from "./market-data-files.mjs";
 import { parseUtcInstant, subtractUtcCalendarMonths } from "./utc-time.mjs";
 import { sharedCollectionSliceSeconds } from "./shared-collection-plan.mjs";
@@ -213,7 +213,7 @@ function configuredBase(configuration, address) {
 function newPoolFacts(base, sourceFrom) {
   return Object.freeze({
     historyFrom: Object.freeze({ ...sourceFrom }),
-    initialize: base.initialize,
+    startAnchor: base.startAnchor,
     poolKey: base.poolKey,
     sourceFrom: Object.freeze({ ...sourceFrom }),
   });
@@ -434,19 +434,16 @@ export function buildInitialMarketDataRecording({
     previousAssets: [],
     transition,
   });
-  const root = validateSelectedRoot({
+  const root = createSelectedRoot({
     assets: membership.nextAssets,
     baseCurrencies: Object.fromEntries(configuration.bases.map((base) => [
       base.baseCurrencyAddress,
       stateReferences.get(baseStateLogicalId(base.baseCurrencyAddress)),
     ])),
     currentUntil: oneCurrentBoundary(collectionResult.bases),
-    poolManager: configuration.poolManager,
     publicationSequence: 1,
     resolutions: candleResolutionCatalog,
-    usdgAddress: configuration.usdgAddress,
-    usdgDecimals: configuration.usdgDecimals,
-  }, configuration);
+  }, configuration, collectionResult.finalizedBlock);
   const encodedRoot = encodeArtifact(root);
   const nextRoot = rootAssetIdentity(root.publicationSequence, encodedRoot.gzipBytes);
   const publicationRecord = validatePublicationRecord({
@@ -959,19 +956,16 @@ export async function buildNextMarketDataRecording({
     previousAssets: selected.root.assets,
     transition,
   });
-  const root = validateSelectedRoot({
+  const root = createSelectedRoot({
     assets: membership.nextAssets,
     baseCurrencies: Object.fromEntries([...nextStateValues].map(([address]) => [
       address,
       stateReferences.get(baseStateLogicalId(address)) ?? selected.root.baseCurrencies[address],
     ])),
     currentUntil: nextCurrentUntil,
-    poolManager: configuration.poolManager,
     publicationSequence: selected.root.publicationSequence + 1,
     resolutions: candleResolutionCatalog,
-    usdgAddress: configuration.usdgAddress,
-    usdgDecimals: configuration.usdgDecimals,
-  }, configuration);
+  }, configuration, collectionResult.finalizedBlock);
   const encodedRoot = encodeArtifact(root);
   const nextRoot = rootAssetIdentity(root.publicationSequence, encodedRoot.gzipBytes);
   const publicationRecord = validatePublicationRecord({

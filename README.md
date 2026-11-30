@@ -10,6 +10,8 @@ availability guarantee.
 
 ## Consumer quick start
 
+To use the collector for another chain, see [Configure a copy for another chain](#configure-a-copy-for-another-chain).
+
 This README defines the public data contract for consumers. `AGENTS.md` governs
 contributors and coding agents working in this repository; its work policy is
 not part of the public data format or consumer protocol.
@@ -158,9 +160,9 @@ exact UTC minute offsets are defined in
 [`.github/workflows/usdg-market-data.yml`](.github/workflows/usdg-market-data.yml). Scheduled runs
 never invoke `repair`.
 
-The fixed primary RPC is `https://rpc.mainnet.chain.robinhood.com`. RPC
-requests refuse redirects. Optional fallbacks are direct HTTPS secret URLs in
-this order:
+The fixed primary RPC is the `primaryRpcUrl` setting in
+[`collector/index-settings.mjs`](collector/index-settings.mjs). RPC requests
+refuse redirects. Optional fallbacks are direct HTTPS secret URLs in this order:
 
 ```text
 INDEX_RPC_FALLBACK_URL_0
@@ -206,6 +208,61 @@ node cli.mjs repair \
   --store directory \
   --root /absolute/path/to/market-data
 ```
+
+## Configure a copy for another chain
+
+This repository is the reference for the collector. Copy its source into a
+separate repository for each chain. Keep the collector, storage, and CLI code
+as copied. Start the new index with its own storage. Leave credentials and any
+published data or local index directories out of the copy.
+
+1. Set the chain ID, Uniswap V4 PoolManager, quote token and decimals, RPC
+   selection, archive format, and repository user agent in
+   [`collector/index-settings.mjs`](collector/index-settings.mjs). For example,
+   an Ethereum Mainnet index quoted in USDC uses this profile:
+
+   ```js
+   export const indexProfile = defineIndexProfile({
+     allowPrimaryRpcOverride: true,
+     archiveFormat: "chain-v1",
+     chainId: "eip155:1",
+     poolManager: "0x000000000004444c5dc75cb358380d2e3de08a90",
+     primaryRpcUrl: "https://ethereum-rpc.publicnode.com",
+     quoteAddress: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+     quoteDecimals: 6,
+     userAgent: "ethereum-token-index",
+   });
+   ```
+
+   `robinhood` preserves the [existing file contract](#logical-files).
+   `chain-v1` includes the chain, quote token, and finalized block in the root.
+   Edit `primaryRpcUrl` in the copy to change its default endpoint. Set
+   `allowPrimaryRpcOverride: true` to accept an optional HTTPS `INDEX_RPC_URL`.
+   Set `primaryRpcUrl: null` to require a URL from the environment.
+   The endpoint must support finalized block and Swap log reads for that chain.
+
+2. Set `registry/market-data.json` to the new chain's market list. For
+   `chain-v1`, include `chainId`, `poolManager`, `quoteAddress`, `quoteDecimals`,
+   and `baseCurrencies`. Each market entry supplies its base decimals, symbol,
+   full `poolKey`, matching `poolId`, and `startAnchor` with a verified block
+   number and UTC timestamp. Use the zero address for a native base asset.
+   A start anchor limits how far history can be filled. Initial collection
+   starts at the latest complete finalized window and fills older ranges from
+   there. An existing publication's recovery uses the original registry bytes.
+
+3. Configure the copy's GitHub Actions writer to use its own repository and
+   concurrency group. A built-in primary RPC works without an `INDEX_RPC_URL`
+   binding. Map that variable from the repository's Actions secret when the
+   profile requires a URL from the environment or when overriding an allowed
+   default in Actions. Use the job's `GITHUB_TOKEN` for its own Releases.
+   Keep automated, manual, and repair writes serialized for the same catalog.
+   Set the collection schedule for the new repository.
+
+4. Run `npm ci --ignore-scripts` and `npm test`, then run `collect` against a
+   clean local directory with the approved RPC. Use `verify` and `read` on the
+   same directory before enabling publication. Select an owner month from the
+   recorded state. For a first Release publication, verify the root and one
+   exact market read without write credentials before relying on the schedule.
 
 ## Logical files
 

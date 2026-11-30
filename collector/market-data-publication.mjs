@@ -86,9 +86,11 @@ function validatePublicationSequence(record, nextRoot = null) {
   ) throw new StoredDataIntegrityError();
 }
 
-function validatePublicationEquation(record, nextRoot) {
+function validatePublicationEquation(record, nextRoot, configuration) {
   validatePublicationRecord(record);
   validatePublicationSequence(record, nextRoot);
+  if (configuration.profile.format.revision !== null
+    && !sameValue(record.finalizedBlock, nextRoot.finalizedBlock)) throw new StoredDataIntegrityError();
   validateMembershipTransition(record.previousAssets, nextRoot.assets);
   const previous = physicalByKey(projectPhysicalIdentities(record.previousAssets));
   const next = physicalByKey(projectPhysicalIdentities(nextRoot.assets));
@@ -417,7 +419,7 @@ export async function recoverMarketDataPublication({ admittedConfiguration, stor
     });
   }
   if (!nextSelected) throw new StoredDataIntegrityError();
-  validatePublicationEquation(record, selected.root);
+  validatePublicationEquation(record, selected.root, admittedConfiguration.configuration);
   await verifyRemoteSelectionTransition({
     configuration: admittedConfiguration.configuration,
     maximumBytes,
@@ -469,7 +471,7 @@ export async function publishMarketDataRecording({ admittedConfiguration, store,
     )
   ) throw new StoredDataIntegrityError();
   if (previousSelection !== null && !sameIdentity(previousSelection.identity, previousSelected?.identity)) throw new StoredDataIntegrityError();
-  validatePublicationEquation(recording.publicationRecord, recording.root);
+  validatePublicationEquation(recording.publicationRecord, recording.root, admittedConfiguration.configuration);
   await validateLocalSelectionTransition({ admittedConfiguration, maximumBytes, previousSelected, previousSelection, recording, store });
   throwIfCancelled(signal);
   const publicationIdentity = publicationRecordAssetIdentity(recording.encodedPublicationRecord.gzipBytes);

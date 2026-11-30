@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { candleResolutionCatalog } from "../collector/candle-resolution.mjs";
-import { loadMarketDataConfiguration } from "../collector/market-data-configuration.mjs";
+import { loadRobinhoodFixtureConfiguration } from "./index-profiles.mjs";
 import {
   baseDayLogicalId,
   baseMonthLogicalId,
@@ -36,7 +36,7 @@ function reference(logicalId, assetSha256, offset) {
 }
 
 test("selection closure rejects membership removed from an unchanged owner", async () => {
-  const { configuration } = await loadMarketDataConfiguration();
+  const { configuration } = await loadRobinhoodFixtureConfiguration();
   const base = configuration.bases[0];
   const stateId = baseStateLogicalId(base.baseCurrencyAddress);
   const monthId = baseMonthLogicalId(base.baseCurrencyAddress, "2026-08");
@@ -69,8 +69,8 @@ test("selection closure rejects membership removed from an unchanged owner", asy
     poolManager: configuration.poolManager,
     publicationSequence: 1,
     resolutions: candleResolutionCatalog,
-    usdgAddress: configuration.usdgAddress,
-    usdgDecimals: configuration.usdgDecimals,
+    usdgAddress: configuration.quoteAddress,
+    usdgDecimals: configuration.quoteDecimals,
   };
   const missing = structuredClone(root);
   missing.assets.find((asset) => asset.sha256 === dataSha).logicalIds = dataLogicalIds.filter((logicalId) => logicalId !== dayId);
@@ -127,7 +127,7 @@ test("stored coverage must retain the base-state PoolId provenance", () => {
 });
 
 test("verification-month admission rejects stale resolution and source provenance", async () => {
-  const { configuration } = await loadMarketDataConfiguration();
+  const { configuration } = await loadRobinhoodFixtureConfiguration();
   const base = configuration.bases[0];
   const address = base.baseCurrencyAddress;
   const monthId = baseMonthLogicalId(address, "2026-08");
@@ -196,7 +196,7 @@ test("verification-month admission rejects stale resolution and source provenanc
 });
 
 test("month and resolution coverage remain inside their owner period", async () => {
-  const { configuration } = await loadMarketDataConfiguration();
+  const { configuration } = await loadRobinhoodFixtureConfiguration();
   const base = configuration.bases[0];
   const assetSha256 = "7".repeat(64);
   const coverage = [{
@@ -227,7 +227,7 @@ test("month and resolution coverage remain inside their owner period", async () 
 });
 
 test("physical asset placement follows owner month and one index kind", async () => {
-  const { configuration } = await loadMarketDataConfiguration();
+  const { configuration } = await loadRobinhoodFixtureConfiguration();
   const address = configuration.bases[0].baseCurrencyAddress;
   const sha256 = "4".repeat(64);
   assert.throws(() => validateSelectedAssetEntry({

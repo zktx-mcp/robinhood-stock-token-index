@@ -2,140 +2,26 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  decodeMarketDataConfiguration,
-  loadMarketDataConfiguration,
-} from "../collector/market-data-configuration.mjs";
-import { RpcEndpointUnavailableError, RpcResponseRejectedError, rpcMethods } from "../collector/rpc-endpoint.mjs";
+  decodeRobinhoodFixtureConfiguration,
+  loadRobinhoodFixtureConfiguration,
+} from "./index-profiles.mjs";
+import { RpcResponseRejectedError } from "../collector/rpc-endpoint.mjs";
+import { FakeSharedRpc } from "./shared-rpc-fixture.mjs";
 import {
   executeSharedCollectionPhase,
   prepareSharedCollectionPhase,
 } from "../collector/shared-collection.mjs";
 import {
-  marketDataBlockHash,
   marketDataConfigurationBytes,
   marketDataSwapLog,
 } from "./market-data-fixtures.mjs";
 
 const minuteFloor = (value) => new Date(Math.floor(Date.parse(value) / 60_000) * 60_000).toISOString();
 
-class FakeSharedRpc {
-  constructor({
-    configuration,
-    configurationInitializeBoundaries = true,
-    originBlock,
-    originTimestamp,
-    finalizedNumber,
-    secondsPerBlock,
-    logs = [],
-    maximumPoolIds,
-    unavailableLogRequest,
-    returnLogsOutsideFilter = false,
-  }) {
-    this.configuration = configuration;
-    this.originBlock = BigInt(originBlock);
-    this.originSeconds = Math.floor(Date.parse(originTimestamp) / 1_000);
-    this.finalizedNumber = BigInt(finalizedNumber);
-    this.secondsPerBlock = secondsPerBlock;
-    this.logs = logs;
-    this.maximumPoolIds = maximumPoolIds;
-    this.unavailableLogRequest = unavailableLogRequest;
-    this.returnLogsOutsideFilter = returnLogsOutsideFilter;
-    this.logRequests = [];
-    this.initializeBlocksByTimestamp = new Map();
-    this.initializeTimestampsByBlock = new Map();
-    if (configurationInitializeBoundaries) {
-      for (const base of configuration.bases) {
-        const timestamp = Math.floor(Date.parse(base.initialize.timestamp) / 60_000) * 60;
-        const block = BigInt(base.initialize.blockNumber);
-        const previous = this.initializeBlocksByTimestamp.get(timestamp);
-        if (previous === undefined || block < previous) this.initializeBlocksByTimestamp.set(timestamp, block);
-        this.initializeTimestampsByBlock.set(block.toString(), timestamp);
-      }
-    }
-  }
-
-  block(number) {
-    const candidate = BigInt(number);
-    const exactTimestamp = this.initializeTimestampsByBlock.get(candidate.toString());
-    return Object.freeze({
-      number: candidate,
-      hash: marketDataBlockHash(candidate),
-      timestampSeconds: exactTimestamp ?? this.originSeconds
-        + Math.floor(Number(candidate - this.originBlock) * this.secondsPerBlock),
-    });
-  }
-
-  blockAt(timestamp) {
-    const seconds = Math.floor(Date.parse(timestamp) / 1_000);
-    const offset = Math.ceil((seconds - this.originSeconds) / this.secondsPerBlock);
-    return this.originBlock + BigInt(offset);
-  }
-
-  async verifyChain(value) {
-    if (value !== 4663) throw new Error("Fixture chain mismatch.");
-  }
-
-  async getBlock(selector) {
-    const number = selector === "finalized" ? this.finalizedNumber : BigInt(selector);
-    if (number > this.finalizedNumber) throw new Error("Fixture block exceeds finality.");
-    return this.block(number);
-  }
-
-  async findFirstBlockAtOrAfterTimestamp(timestamp, minimumBlock, maximumBlock, { maximumBlockHeader } = {}) {
-    let low = BigInt(minimumBlock);
-    let high = BigInt(maximumBlock);
-    if (maximumBlockHeader !== undefined && maximumBlockHeader.number !== high) {
-      throw new Error("Fixture maximum block header is invalid.");
-    }
-    const exact = this.initializeBlocksByTimestamp.get(timestamp);
-    if (exact !== undefined && exact >= low && exact <= high) return exact;
-    if (this.block(high).timestampSeconds < timestamp) return high + 1n;
-    while (low < high) {
-      const middle = (low + high) >> 1n;
-      if (this.block(middle).timestampSeconds < timestamp) low = middle + 1n;
-      else high = middle;
-    }
-    return low;
-  }
-
-  async getLogs({ address, poolIds, swapTopic, fromBlock, toBlock }) {
-    if (address !== this.configuration.poolManager || swapTopic !== this.configuration.swapTopic) {
-      throw new Error("Fixture log source is invalid.");
-    }
-    this.logRequests.push({ fromBlock: BigInt(fromBlock), toBlock: BigInt(toBlock), poolIds: [...poolIds] });
-    if (this.logRequests.length === this.unavailableLogRequest) {
-      throw new RpcEndpointUnavailableError("required_resource_unavailable", { rpcMethod: rpcMethods.getLogs });
-    }
-    if (this.maximumPoolIds !== undefined && poolIds.length > this.maximumPoolIds) {
-      throw new RpcResponseRejectedError("response_too_large", { rpcMethod: rpcMethods.getLogs });
-    }
-    const selected = new Set(poolIds);
-    return this.logs.filter((log) => {
-      const number = BigInt(log.blockNumber);
-      return number >= fromBlock && number <= toBlock
-        && (this.returnLogsOutsideFilter || selected.has(log.topics[1]));
-    });
-  }
-
-  async getBlockHeaders(expectations, _batchSize, { minimumTimestampSeconds, maximumTimestampSeconds }) {
-    const output = new Map();
-    for (const expectation of expectations) {
-      const block = this.block(expectation.number);
-      if (
-        block.hash !== expectation.hash
-        || block.timestampSeconds < minimumTimestampSeconds
-        || block.timestampSeconds >= maximumTimestampSeconds
-      ) throw new Error("Fixture header is outside its expected range.");
-      output.set(block.number.toString(), block);
-    }
-    return output;
-  }
-}
-
 function baseState(base, currentUntil, { historyFrom } = {}) {
   const sourceFrom = {
-    blockNumber: (BigInt(base.initialize.blockNumber) - 1n).toString(),
-    timestamp: minuteFloor(base.initialize.timestamp),
+    blockNumber: (BigInt(base.startAnchor.blockNumber) - 1n).toString(),
+    timestamp: minuteFloor(base.startAnchor.timestamp),
   };
   const admittedHistoryFrom = historyFrom ?? sourceFrom;
   return {
@@ -143,7 +29,7 @@ function baseState(base, currentUntil, { historyFrom } = {}) {
     pools: {
       [base.poolId]: {
         historyFrom: admittedHistoryFrom,
-        initialize: base.initialize,
+        startAnchor: base.startAnchor,
         poolKey: base.poolKey,
         sourceFrom,
       },
@@ -162,8 +48,8 @@ function stateFor(configuration, bases, currentUntil, histories = {}) {
   return {
     currentUntil,
     poolManager: configuration.poolManager,
-    usdgAddress: configuration.usdgAddress,
-    usdgDecimals: configuration.usdgDecimals,
+    quoteAddress: configuration.quoteAddress,
+    quoteDecimals: configuration.quoteDecimals,
     baseCurrencies: Object.fromEntries(bases.map((base) => [
       base.baseCurrencyAddress,
       baseState(base, currentUntil, { historyFrom: histories[base.baseCurrencyAddress] }),
@@ -180,7 +66,7 @@ async function collectSharedPhase(inputs) {
 }
 
 test("one undivided request covers all PoolIds before capacity-only PoolId splitting", async () => {
-  const admittedConfiguration = await loadMarketDataConfiguration();
+  const admittedConfiguration = await loadRobinhoodFixtureConfiguration();
   const { configuration } = admittedConfiguration;
   const originBlock = 50_000_000n;
   const currentUntil = { blockNumber: originBlock.toString(), timestamp: "2026-08-27T00:00:00.000Z" };
@@ -215,7 +101,7 @@ test("one undivided request covers all PoolIds before capacity-only PoolId split
 });
 
 test("endpoint fallback discards a partial history attempt and repeats the exact prepared ranges", async () => {
-  const admittedConfiguration = await loadMarketDataConfiguration();
+  const admittedConfiguration = await loadRobinhoodFixtureConfiguration();
   const { configuration } = admittedConfiguration;
   const originBlock = 50_000_000n;
   const currentUntil = { blockNumber: originBlock.toString(), timestamp: "2026-08-27T00:15:00.000Z" };
@@ -295,7 +181,7 @@ test("endpoint fallback discards a partial history attempt and repeats the exact
 });
 
 test("a malformed earlier page is fatal before a later page can become unavailable", async () => {
-  const admittedConfiguration = await loadMarketDataConfiguration();
+  const admittedConfiguration = await loadRobinhoodFixtureConfiguration();
   const { configuration } = admittedConfiguration;
   const originBlock = 50_000_000n;
   const currentUntil = { blockNumber: originBlock.toString(), timestamp: "2026-08-27T00:15:00.000Z" };
@@ -350,7 +236,7 @@ test("a malformed earlier page is fatal before a later page can become unavailab
 });
 
 test("a malformed log outside the requested PoolId set is fatal before fallback", async () => {
-  const admittedConfiguration = await loadMarketDataConfiguration();
+  const admittedConfiguration = await loadRobinhoodFixtureConfiguration();
   const { configuration } = admittedConfiguration;
   const originBlock = 50_000_000n;
   const currentUntil = { blockNumber: originBlock.toString(), timestamp: "2026-08-27T00:00:00.000Z" };
@@ -394,7 +280,7 @@ test("a malformed log outside the requested PoolId set is fatal before fallback"
 });
 
 test("a prepared phase performs no log read and fixes the target reused by the next phase", async () => {
-  const admittedConfiguration = await loadMarketDataConfiguration();
+  const admittedConfiguration = await loadRobinhoodFixtureConfiguration();
   const { configuration } = admittedConfiguration;
   const originBlock = 50_000_000n;
   const rpc = new FakeSharedRpc({
@@ -436,21 +322,21 @@ test("a prepared phase performs no log read and fixes the target reused by the n
 });
 
 test("a new PoolId exposes the first block of its Initialize minute as sourceFrom", async () => {
-  const admittedConfiguration = await loadMarketDataConfiguration();
+  const admittedConfiguration = await loadRobinhoodFixtureConfiguration();
   const { configuration } = admittedConfiguration;
   const oldest = configuration.bases.reduce((left, right) => (
-    BigInt(left.initialize.blockNumber) < BigInt(right.initialize.blockNumber) ? left : right
+    BigInt(left.startAnchor.blockNumber) < BigInt(right.startAnchor.blockNumber) ? left : right
   ));
-  const initializeMinute = minuteFloor(oldest.initialize.timestamp);
-  const firstMinuteBlock = BigInt(oldest.initialize.blockNumber) - 100n;
+  const initializeMinute = minuteFloor(oldest.startAnchor.timestamp);
+  const firstMinuteBlock = BigInt(oldest.startAnchor.blockNumber) - 100n;
   const secondsIntoMinute = Math.max(
     1,
-    Math.floor((Date.parse(oldest.initialize.timestamp) - Date.parse(initializeMinute)) / 1_000),
+    Math.floor((Date.parse(oldest.startAnchor.timestamp) - Date.parse(initializeMinute)) / 1_000),
   );
   const secondsPerBlock = secondsIntoMinute / 100;
   const rpc = new FakeSharedRpc({
     configuration,
-    configurationInitializeBoundaries: false,
+    configurationStartAnchorBoundaries: false,
     originBlock: firstMinuteBlock,
     originTimestamp: initializeMinute,
     finalizedNumber: firstMinuteBlock + BigInt(Math.ceil(70 / secondsPerBlock)),
@@ -468,11 +354,11 @@ test("a new PoolId exposes the first block of its Initialize minute as sourceFro
     blockNumber: firstMinuteBlock.toString(),
     timestamp: initializeMinute,
   });
-  assert.notEqual(source.sourceFrom.blockNumber, oldest.initialize.blockNumber);
+  assert.notEqual(source.sourceFrom.blockNumber, oldest.startAnchor.blockNumber);
 });
 
 test("a new base Initialize block must fit its exact initial block boundaries", async () => {
-  const admitted = await loadMarketDataConfiguration();
+  const admitted = await loadRobinhoodFixtureConfiguration();
   const originBlock = 50_000_000n;
   const missingAddress = admitted.configuration.bases.at(-1).baseCurrencyAddress;
   for (const blockNumber of [originBlock + 4n, originBlock + 15n]) {
@@ -481,11 +367,11 @@ test("a new base Initialize block must fit its exact initial block boundaries", 
       blockNumber: blockNumber.toString(),
       timestamp: "2026-08-27T00:05:30.000Z",
     };
-    const changed = decodeMarketDataConfiguration(marketDataConfigurationBytes(changedValue));
+    const changed = decodeRobinhoodFixtureConfiguration(marketDataConfigurationBytes(changedValue));
     const { configuration } = changed;
     const rpc = new FakeSharedRpc({
       configuration,
-      configurationInitializeBoundaries: false,
+      configurationStartAnchorBoundaries: false,
       originBlock,
       originTimestamp: "2026-08-27T00:00:00.000Z",
       finalizedNumber: originBlock + 60n,
@@ -506,7 +392,7 @@ test("a new base Initialize block must fit its exact initial block boundaries", 
 });
 
 test("execution rejects a different prior state even when it produces the same work ranges", async () => {
-  const admittedConfiguration = await loadMarketDataConfiguration();
+  const admittedConfiguration = await loadRobinhoodFixtureConfiguration();
   const { configuration } = admittedConfiguration;
   const originBlock = 50_000_000n;
   const currentUntil = {
@@ -547,7 +433,7 @@ test("execution rejects a different prior state even when it produces the same w
 });
 
 test("repair uses its recorded block range for both the request and returned coverage", async () => {
-  const admittedConfiguration = await loadMarketDataConfiguration();
+  const admittedConfiguration = await loadRobinhoodFixtureConfiguration();
   const { configuration } = admittedConfiguration;
   const originBlock = 50_000_000n;
   const originTimestamp = "2026-08-27T00:00:00.000Z";
@@ -598,7 +484,7 @@ test("repair uses its recorded block range for both the request and returned cov
 });
 
 test("repair rejects a block that is not the first block at its timestamp boundary", async () => {
-  const admittedConfiguration = await loadMarketDataConfiguration();
+  const admittedConfiguration = await loadRobinhoodFixtureConfiguration();
   const { configuration } = admittedConfiguration;
   const originBlock = 50_000_000n;
   const rpc = new FakeSharedRpc({
@@ -635,7 +521,7 @@ test("repair rejects a block that is not the first block at its timestamp bounda
 });
 
 test("an endpoint behind the selected current boundary falls back before planning", async () => {
-  const admittedConfiguration = await loadMarketDataConfiguration();
+  const admittedConfiguration = await loadRobinhoodFixtureConfiguration();
   const { configuration } = admittedConfiguration;
   const originBlock = 50_000_000n;
   const currentUntil = {
@@ -669,7 +555,7 @@ test("an endpoint behind the selected current boundary falls back before plannin
 });
 
 test("malformed duplicate Swap identity remains fatal", async () => {
-  const admittedConfiguration = await loadMarketDataConfiguration();
+  const admittedConfiguration = await loadRobinhoodFixtureConfiguration();
   const { configuration } = admittedConfiguration;
   const originBlock = 50_000_000n;
   const currentUntil = {

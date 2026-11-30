@@ -3,7 +3,6 @@ import { canonicalBytes, canonicalJson, sha256Hex } from "./canonical.mjs";
 import {
   decodeMarketDataConfiguration,
   MarketDataConfigurationError,
-  marketDataNumericChainId,
 } from "./market-data-configuration.mjs";
 import {
   maximumRpcBatchSize,
@@ -126,29 +125,29 @@ function configurationInput(admittedConfiguration) {
   ) {
     throw new TypeError("Admitted market-data configuration is invalid.");
   }
-  const decoded = decodeMarketDataConfiguration(admittedConfiguration.bytes);
+  const decoded = decodeMarketDataConfiguration(admittedConfiguration.bytes, admittedConfiguration.configuration?.profile);
   if (decoded.sha256 !== admittedConfiguration.sha256) {
     throw new TypeError("Admitted market-data configuration identity is invalid.");
   }
   return decoded;
 }
 
-function validateNewBaseInitialBoundary(configuredBase, sourceFrom, until) {
-  const initializeMinute = formatUtcInstant(
+function validateNewBaseInitialBoundary(configuredBase, sourceFrom, until, anchorLabel) {
+  const startAnchorMinute = formatUtcInstant(
     Math.floor(parseUtcInstantSeconds(
-      configuredBase.initialize.timestamp,
-      "Initialize timestamp",
+      configuredBase.startAnchor.timestamp,
+      "start anchor timestamp",
     ) / minuteSeconds) * minuteSeconds,
-    "Initialize minute",
+    "start anchor minute",
   );
   if (
-    sourceFrom.timestamp !== initializeMinute
-    || initializeMinute >= until.timestamp
-    || BigInt(sourceFrom.blockNumber) > BigInt(configuredBase.initialize.blockNumber)
-    || BigInt(configuredBase.initialize.blockNumber) >= BigInt(until.blockNumber)
+    sourceFrom.timestamp !== startAnchorMinute
+    || startAnchorMinute >= until.timestamp
+    || BigInt(sourceFrom.blockNumber) > BigInt(configuredBase.startAnchor.blockNumber)
+    || BigInt(configuredBase.startAnchor.blockNumber) >= BigInt(until.blockNumber)
   ) {
     throw new MarketDataConfigurationError(
-      `Base currency ${configuredBase.baseCurrencyAddress} Initialize fact is outside its initial coverage.`,
+      `Base currency ${configuredBase.baseCurrencyAddress} ${anchorLabel} fact is outside its initial coverage.`,
     );
   }
 }
@@ -161,7 +160,7 @@ function sourceFromPool({ baseCurrencyAddress, decimals, poolId, poolKey }, conf
       baseIsCurrency0: poolKey.currency0 === baseCurrencyAddress,
       poolId,
       poolManager: configuration.poolManager,
-      quoteDecimals: configuration.usdgDecimals,
+      quoteDecimals: configuration.quoteDecimals,
       swapTopic: configuration.swapTopic,
     }),
   });
@@ -201,8 +200,8 @@ function minimumSearchBlock(state) {
   return blocks.reduce((minimum, value) => value < minimum ? value : minimum);
 }
 
-async function fixedFinalizedBlock(rpc, fixed) {
-  await rpc.verifyChain(marketDataNumericChainId);
+async function fixedFinalizedBlock(rpc, fixed, numericChainId) {
+  await rpc.verifyChain(numericChainId);
   const observed = await rpc.getBlock("finalized");
   if (fixed === null) return Object.freeze({ ...observed });
   if (observed.number < fixed.number) {
@@ -295,7 +294,7 @@ function addBoundary(boundaries, boundary) {
 }
 
 async function prepareEndpoint({ rpc, configuration, state, repair, fixedFinalized }) {
-  const finalized = await fixedFinalizedBlock(rpc, fixedFinalized);
+  const finalized = await fixedFinalizedBlock(rpc, fixedFinalized, configuration.numericChainId);
   const blockIdentities = createBlockIdentities();
   admitBlockIdentity(finalized, blockIdentities);
   const currentRequiredBlock = state === null ? 0n : BigInt(state.currentUntil.blockNumber);
@@ -360,10 +359,10 @@ async function prepareEndpoint({ rpc, configuration, state, repair, fixedFinaliz
     if (baseState === undefined) {
       const timestamp = formatUtcInstant(
         Math.floor(parseUtcInstantSeconds(
-          configuredBase.initialize.timestamp,
-          "Initialize timestamp",
+          configuredBase.startAnchor.timestamp,
+          "start anchor timestamp",
         ) / minuteSeconds) * minuteSeconds,
-        "Initialize minute",
+        "start anchor minute",
       );
       sourceFrom = addBoundary(boundaries, await resolveBoundary(
         rpc,
@@ -376,7 +375,7 @@ async function prepareEndpoint({ rpc, configuration, state, repair, fixedFinaliz
       if (until === undefined) {
         throw rejectRpc("response_result_invalid", rpcMethods.getBlockByNumber);
       }
-      validateNewBaseInitialBoundary(configuredBase, sourceFrom, until);
+      validateNewBaseInitialBoundary(configuredBase, sourceFrom, until, configuration.profile.format.anchorLabel);
     } else {
       sourceFrom = boundaries.get(state.currentUntil.timestamp);
       if (sourceFrom === undefined) {

@@ -3,6 +3,8 @@
 import { pathToFileURL } from "node:url";
 
 import { isCanonicalAddress, isCanonicalBytes32 } from "./collector/hex-data.mjs";
+import { requireIndexProfile } from "./collector/index-profile.mjs";
+import { indexProfile } from "./collector/index-settings.mjs";
 import { maximumMarketDataAssetBytes } from "./collector/market-data-assets.mjs";
 import { loadMarketDataConfiguration } from "./collector/market-data-configuration.mjs";
 import {
@@ -13,7 +15,6 @@ import { createMarketDataReader } from "./collector/market-data-reader.mjs";
 import { verifyMarketDataRecording } from "./collector/market-data-verifier.mjs";
 import { RpcClient } from "./collector/rpc-client.mjs";
 import {
-  marketDataPrimaryRpcUrl,
   marketDataRpcLimits,
   maximumRpcEndpointCount,
   validateRpcUrl,
@@ -39,15 +40,24 @@ export function rpcEndpointSourceName(index) {
   return rpcEndpointSourceNames[index];
 }
 
-export function selectRpcUrls(environment) {
+export function selectRpcUrls(environment, profile = indexProfile) {
+  requireIndexProfile(profile);
   if (environment === null || typeof environment !== "object" || Array.isArray(environment)) throw new Error("RPC environment is invalid.");
   const allowed = new Set(rpcFallbackEnvironmentNames);
+  if (profile.allowPrimaryRpcOverride) allowed.add("INDEX_RPC_URL");
   for (const [name, value] of Object.entries(environment)) {
     if (name.startsWith("INDEX_RPC_") && value !== undefined && value !== "" && !allowed.has(name)) {
       throw new Error("RPC environment contains an unsupported setting.");
     }
   }
-  const values = [validateRpcUrl(marketDataPrimaryRpcUrl, "Fixed primary RPC URL")];
+  const configuredPrimary = environment.INDEX_RPC_URL;
+  const primary = profile.allowPrimaryRpcOverride && configuredPrimary !== undefined && configuredPrimary !== ""
+    ? validateRpcUrl(configuredPrimary, "INDEX_RPC_URL")
+    : profile.primaryRpcUrl;
+  if (primary === null) {
+    throw new Error("INDEX_RPC_URL is required for Ethereum collection.");
+  }
+  const values = [primary];
   let missing = false;
   for (const name of rpcFallbackEnvironmentNames) {
     const value = environment[name];
@@ -120,11 +130,11 @@ export function parseArguments(argv) {
   });
 }
 
-function createRpcClients(environment, signal) {
-  return selectRpcUrls(environment).map((url) => new RpcClient({ ...marketDataRpcLimits, signal, url }));
+function createRpcClients(environment, profile, signal) {
+  return selectRpcUrls(environment, profile).map((url) => new RpcClient({ ...marketDataRpcLimits, signal, url }));
 }
 
-function createCommandStore(options, environment, signal) {
+function createCommandStore(options, environment, profile, signal) {
   const mutates = options.operation === "collect" || options.operation === "repair";
   if (options.store === "github" && mutates && (typeof environment.GITHUB_TOKEN !== "string" || environment.GITHUB_TOKEN.length === 0)) {
     throw new Error("GITHUB_TOKEN is required for GitHub storage mutation.");
@@ -137,6 +147,7 @@ function createCommandStore(options, environment, signal) {
     root: options.root,
     signal,
     token: mutates ? environment.GITHUB_TOKEN : undefined,
+    userAgent: profile.userAgent,
   });
 }
 
@@ -168,7 +179,7 @@ function repairInput(options) {
 export async function runCommand(options, admittedConfiguration, {
   environment,
   signal,
-  store = createCommandStore(options, environment, signal),
+  store = createCommandStore(options, environment, admittedConfiguration.configuration.profile, signal),
   writeLog = (line) => process.stderr.write(line),
 } = {}) {
   const onEndpointFailure = (failure) => {
@@ -190,7 +201,7 @@ export async function runCommand(options, admittedConfiguration, {
       resolution: options.resolution,
     });
   }
-  const rpcClients = createRpcClients(environment, signal);
+  const rpcClients = createRpcClients(environment, admittedConfiguration.configuration.profile, signal);
   if (options.operation === "collect") {
     return runMarketDataCollectOperation({ admittedConfiguration, onEndpointFailure, rpcClients, signal, store });
   }
@@ -205,26 +216,35 @@ export async function runCommand(options, admittedConfiguration, {
 }
 
 export async function main(argv, {
+  configurationPath,
   environment = process.env,
+  profile = indexProfile,
   signal,
   writeLog = (line) => process.stderr.write(line),
   writeOutput = (line) => process.stdout.write(line),
 } = {}) {
   const options = parseArguments(argv);
-  const admittedConfiguration = await loadMarketDataConfiguration();
+  const admittedConfiguration = await loadMarketDataConfiguration(configurationPath, profile);
   const result = await runCommand(options, admittedConfiguration, { environment, signal, writeLog });
   const envelope = Object.freeze({ ok: true, operation: options.operation, result });
   writeOutput(`${JSON.stringify(envelope)}\n`);
   return envelope;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+async function runCli() {
   const controller = new AbortController();
   const abort = () => controller.abort(new Error("Operation cancelled."));
   process.once("SIGINT", abort);
   process.once("SIGTERM", abort);
-  main(process.argv.slice(2), { signal: controller.signal }).then(() => {}).catch((error) => {
+  try {
+    await main(process.argv.slice(2), { signal: controller.signal });
+  } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     process.exitCode = 1;
-  });
+  } finally {
+    process.removeListener("SIGINT", abort);
+    process.removeListener("SIGTERM", abort);
+  }
 }
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await runCli();

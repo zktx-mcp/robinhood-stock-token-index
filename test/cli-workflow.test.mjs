@@ -1,18 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
 import {
+  main,
   parseArguments,
   rpcEndpointSourceName,
-  runCommand,
   selectRpcUrls,
 } from "../cli.mjs";
+import { indexProfile } from "../collector/index-settings.mjs";
 import { loadMarketDataConfiguration } from "../collector/market-data-configuration.mjs";
-import { maximumMarketDataAssetBytes } from "../collector/market-data-assets.mjs";
-import { DirectoryStore } from "../storage/directory-store.mjs";
+import { robinhoodProfile } from "./index-profiles.mjs";
 
 test("the CLI owns one shared collection target and exact read and repair inputs", () => {
   assert.deepEqual(parseArguments([
@@ -56,47 +56,65 @@ test("the CLI owns one shared collection target and exact read and repair inputs
 });
 
 test("RPC endpoints use the fixed primary and two ordered optional fallback secrets", () => {
-  assert.deepEqual(selectRpcUrls({}), ["https://rpc.mainnet.chain.robinhood.com/"]);
+  assert.deepEqual(selectRpcUrls({}, robinhoodProfile), ["https://rpc.mainnet.chain.robinhood.com/"]);
   assert.deepEqual(selectRpcUrls({
     INDEX_RPC_FALLBACK_URL_0: "https://second.example/key",
     INDEX_RPC_FALLBACK_URL_1: "https://third.example/key",
-  }), ["https://rpc.mainnet.chain.robinhood.com/", "https://second.example/key", "https://third.example/key"]);
+  }, robinhoodProfile), ["https://rpc.mainnet.chain.robinhood.com/", "https://second.example/key", "https://third.example/key"]);
   assert.equal(rpcEndpointSourceName(0), "primary");
   assert.equal(rpcEndpointSourceName(1), "INDEX_RPC_FALLBACK_URL_0");
   assert.throws(() => selectRpcUrls({
     INDEX_RPC_FALLBACK_URL_1: "https://third.example",
-  }), /contiguous/);
+  }, robinhoodProfile), /contiguous/);
   assert.throws(() => selectRpcUrls({
     INDEX_RPC_URL: "https://primary.example",
     INDEX_RPC_EXTRA: "https://extra.example",
-  }), /unsupported/);
+  }, robinhoodProfile), /unsupported/);
 });
 
 test("read and verify report no selected root without claiming physical storage is empty", async () => {
   const admittedConfiguration = await loadMarketDataConfiguration();
-  const store = new DirectoryStore({
-    maximumArtifactBytes: maximumMarketDataAssetBytes,
-    root: await mkdtemp(join(tmpdir(), "market-data-cli-")),
-  });
-  const verify = await runCommand(parseArguments([
-    "verify", "--store", "directory", "--root", store.root,
-  ]), admittedConfiguration, { environment: {}, store });
-  assert.deepEqual(verify, { status: "unpublished" });
-  const base = admittedConfiguration.configuration.bases[0].baseCurrencyAddress;
-  const read = await runCommand(parseArguments([
-    "read", "--base", base, "--month", "2026-08", "--resolution", "1m",
-    "--store", "directory", "--root", store.root,
-  ]), admittedConfiguration, { environment: {}, store });
-  assert.deepEqual(read, { status: "unpublished" });
+  const root = await mkdtemp(join(tmpdir(), "market-data-cli-"));
+  try {
+    const location = ["--store", "directory", "--root", root];
+    const options = { environment: {}, writeOutput: () => {} };
+    const verify = await main(["verify", ...location], options);
+    assert.deepEqual(verify.result, { status: "unpublished" });
+    const base = admittedConfiguration.configuration.bases[0].baseCurrencyAddress;
+    const read = await main([
+      "read", "--base", base, "--month", "2026-08", "--resolution", "1m", ...location,
+    ], options);
+    assert.deepEqual(read.result, { status: "unpublished" });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
-test("the qualified workflow schedules only shared collect every fifteen minutes", async () => {
-  const source = await readFile(new URL("../.github/workflows/usdg-market-data.yml", import.meta.url), "utf8");
-  assert.deepEqual([...source.matchAll(/- cron: "([^"]+)"/g)].map((match) => match[1]), ["8,23,38,53 * * * *"]);
-  assert.doesNotMatch(source, /INDEX_RPC_URL/);
-  assert.match(source, /INDEX_RPC_FALLBACK_URL_0: \$\{\{ secrets\.INDEX_RPC_FALLBACK_URL_0 \}\}/);
+test("the configured workflow schedules shared collection and publishes only to this repository", async () => {
+  const directory = new URL("../.github/workflows/", import.meta.url);
+  const names = (await readdir(directory)).filter((name) => /\.ya?ml$/u.test(name));
+  const scripts = await Promise.all(names.map((name) => readFile(new URL(name, directory), "utf8")));
+  const publishers = scripts.filter((source) => /node cli\.mjs (?:collect|repair)\b/u.test(source));
+  assert.equal(publishers.length, 1, "Expected one market-data publishing workflow.");
+  const [source] = publishers;
+  assert.match(source, /^\s+schedule:\s*\n\s+-\s+cron:\s*\S/mu);
+  const hasPrimaryBinding = /^[ \t]+INDEX_RPC_URL[ \t]*:/mu.test(source);
+  const primarySecretLine = /^[ \t]+INDEX_RPC_URL[ \t]*:[ \t]*\$\{\{[ \t]*secrets\.INDEX_RPC_URL[ \t]*\}\}[ \t]*$/mu;
+  if (indexProfile.primaryRpcUrl === null || hasPrimaryBinding) {
+    assert.ok(indexProfile.allowPrimaryRpcOverride, "The workflow cannot override the fixed primary RPC.");
+    assert.match(source, primarySecretLine, "The workflow must read INDEX_RPC_URL from its repository secret.");
+  }
+  if (indexProfile.chainId === robinhoodProfile.chainId) {
+    assert.deepEqual([...source.matchAll(/- cron: "([^"]+)"/g)].map((match) => match[1]), ["8,23,38,53 * * * *"]);
+    assert.match(source, /INDEX_RPC_FALLBACK_URL_0: \$\{\{ secrets\.INDEX_RPC_FALLBACK_URL_0 \}\}/);
+    assert.match(source, /INDEX_RPC_FALLBACK_URL_1: \$\{\{ secrets\.INDEX_RPC_FALLBACK_URL_1 \}\}/);
+  }
   assert.match(source, /node cli\.mjs collect --store github/);
   assert.match(source, /node cli\.mjs repair/);
+  assert.match(source, /INDEX_REPOSITORY: \$\{\{ github\.repository \}\}/);
+  const destinations = [...source.matchAll(/--repository (.*)$/gmu)].map((match) => match[1].trim());
+  assert.deepEqual(destinations, ['"${INDEX_REPOSITORY}"', '"${INDEX_REPOSITORY}"']);
+  assert.match(source, /GITHUB_TOKEN: \$\{\{ github\.token \}\}/);
   assert.doesNotMatch(source, /--pair|--group|--schedule|targetKind|targetId/);
   assert.match(source, /github\.event_name == 'workflow_dispatch' \|\| github\.event_name == 'schedule'/);
   assert.match(source, /EVENT_NAME: \$\{\{ github\.event_name \}\}/);

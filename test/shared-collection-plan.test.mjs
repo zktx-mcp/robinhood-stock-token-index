@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  decodeMarketDataConfiguration,
-  loadMarketDataConfiguration,
-} from "../collector/market-data-configuration.mjs";
+  decodeRobinhoodFixtureConfiguration,
+  loadRobinhoodFixtureConfiguration,
+} from "./index-profiles.mjs";
 import { derivePoolId } from "../collector/pool-key.mjs";
 import { planSharedCollectionPhase } from "../collector/shared-collection-plan.mjs";
 import { marketDataConfigurationBytes } from "./market-data-fixtures.mjs";
@@ -13,8 +13,8 @@ const minuteFloor = (value) => new Date(Math.floor(Date.parse(value) / 60_000) *
 
 function baseState(base, currentUntil, { historyFrom } = {}) {
   const sourceFrom = {
-    blockNumber: (BigInt(base.initialize.blockNumber) - 1n).toString(),
-    timestamp: minuteFloor(base.initialize.timestamp),
+    blockNumber: (BigInt(base.startAnchor.blockNumber) - 1n).toString(),
+    timestamp: minuteFloor(base.startAnchor.timestamp),
   };
   const admittedHistoryFrom = historyFrom ?? sourceFrom;
   return {
@@ -22,7 +22,7 @@ function baseState(base, currentUntil, { historyFrom } = {}) {
     pools: {
       [base.poolId]: {
         historyFrom: admittedHistoryFrom,
-        initialize: base.initialize,
+        startAnchor: base.startAnchor,
         poolKey: base.poolKey,
         sourceFrom,
       },
@@ -41,8 +41,8 @@ function selectedState(configuration, selectedBases, currentUntil, historyByAddr
   return {
     currentUntil,
     poolManager: configuration.poolManager,
-    usdgAddress: configuration.usdgAddress,
-    usdgDecimals: configuration.usdgDecimals,
+    quoteAddress: configuration.quoteAddress,
+    quoteDecimals: configuration.quoteDecimals,
     baseCurrencies: Object.fromEntries(selectedBases.map((base) => [
       base.baseCurrencyAddress,
       baseState(base, currentUntil, { historyFrom: historyByAddress[base.baseCurrencyAddress] }),
@@ -51,7 +51,7 @@ function selectedState(configuration, selectedBases, currentUntil, historyByAddr
 }
 
 test("current collection joins every new-base suffix to the overlapping shared query", async () => {
-  const { configuration } = await loadMarketDataConfiguration();
+  const { configuration } = await loadRobinhoodFixtureConfiguration();
   const selectedBases = configuration.bases.slice(0, 2);
   const currentUntil = { blockNumber: "50000000", timestamp: "2026-08-27T00:00:00.000Z" };
   const target = { blockNumber: "50000100", timestamp: "2026-08-27T00:15:00.000Z" };
@@ -74,7 +74,7 @@ test("current collection joins every new-base suffix to the overlapping shared q
 });
 
 test("current backlog initializes configured bases at the same coverage end", async () => {
-  const { configuration } = await loadMarketDataConfiguration();
+  const { configuration } = await loadRobinhoodFixtureConfiguration();
   const selectedBases = configuration.bases.slice(0, 2);
   const currentUntil = { blockNumber: "50000000", timestamp: "2026-08-26T23:00:00.000Z" };
   const target = { blockNumber: "50001000", timestamp: "2026-08-27T00:15:00.000Z" };
@@ -98,10 +98,10 @@ test("current backlog initializes configured bases at the same coverage end", as
 });
 
 test("a configured base waits for the first coverage end after its Initialize minute", async () => {
-  const admitted = await loadMarketDataConfiguration();
+  const admitted = await loadRobinhoodFixtureConfiguration();
   const configuration = structuredClone(admitted.configuration);
   const missing = configuration.bases.at(-1);
-  missing.initialize = {
+  missing.startAnchor = {
     blockNumber: "50000500",
     timestamp: "2026-08-26T23:30:00.000Z",
   };
@@ -120,7 +120,7 @@ test("a configured base waits for the first coverage end after its Initialize mi
 });
 
 test("overlapping history slices emit their common range once with the PoolId union", async () => {
-  const { configuration } = await loadMarketDataConfiguration();
+  const { configuration } = await loadRobinhoodFixtureConfiguration();
   const currentUntil = { blockNumber: "50000000", timestamp: "2026-08-27T00:15:00.000Z" };
   const [first, second] = configuration.bases;
   const histories = {
@@ -154,17 +154,17 @@ test("overlapping history slices emit their common range once with the PoolId un
 });
 
 test("repair plans only its selected PoolId range", async () => {
-  const { configuration } = await loadMarketDataConfiguration();
+  const { configuration } = await loadRobinhoodFixtureConfiguration();
   const currentUntil = { blockNumber: "50000000", timestamp: "2026-08-27T00:15:00.000Z" };
   const state = selectedState(configuration, configuration.bases, currentUntil);
   const base = configuration.bases[0];
   const repair = {
     baseCurrencyAddress: base.baseCurrencyAddress,
-    fromBlock: base.initialize.blockNumber,
-    fromTimestamp: minuteFloor(base.initialize.timestamp),
+    fromBlock: base.startAnchor.blockNumber,
+    fromTimestamp: minuteFloor(base.startAnchor.timestamp),
     poolId: base.poolId,
-    untilBlock: (BigInt(base.initialize.blockNumber) + 1n).toString(),
-    untilTimestamp: new Date(Date.parse(minuteFloor(base.initialize.timestamp)) + 60_000).toISOString(),
+    untilBlock: (BigInt(base.startAnchor.blockNumber) + 1n).toString(),
+    untilTimestamp: new Date(Date.parse(minuteFloor(base.startAnchor.timestamp)) + 60_000).toISOString(),
   };
   const plan = planSharedCollectionPhase({ configuration, state, target: currentUntil, repair });
   assert.equal(plan.phase, "repair");
@@ -176,7 +176,7 @@ test("repair plans only its selected PoolId range", async () => {
 });
 
 test("a configured PoolId change cannot begin after the selected current boundary", async () => {
-  const admitted = await loadMarketDataConfiguration();
+  const admitted = await loadRobinhoodFixtureConfiguration();
   const originalConfiguration = admitted.configuration;
   const currentUntil = { blockNumber: "50000000", timestamp: "2026-08-27T00:00:00.000Z" };
   const state = selectedState(originalConfiguration, originalConfiguration.bases, currentUntil);
@@ -186,7 +186,7 @@ test("a configured PoolId change cannot begin after the selected current boundar
   record.poolKey.fee += 1;
   record.poolId = derivePoolId(record.poolKey);
   record.initialize = { blockNumber: "50000001", timestamp: "2026-08-27T00:00:30.000Z" };
-  const changed = decodeMarketDataConfiguration(marketDataConfigurationBytes(changedValue)).configuration;
+  const changed = decodeRobinhoodFixtureConfiguration(marketDataConfigurationBytes(changedValue)).configuration;
   assert.throws(() => planSharedCollectionPhase({
     configuration: changed,
     state,
