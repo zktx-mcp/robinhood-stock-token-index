@@ -163,14 +163,11 @@ function validateRpcResponse(value, requests, batch) {
 }
 
 async function readBoundedResponse(response, maximumResponseBytes, rpcMethod) {
-  const contentLength = response.headers?.get?.("content-length");
-  if (contentLength !== null && contentLength !== undefined && Number(contentLength) > maximumResponseBytes) {
-    throw responseRejected("response_too_large", rpcMethod);
-  }
+  if (response.body === null) return Buffer.alloc(0);
   const chunks = [];
   let byteLength = 0;
-  if (response.body?.getReader) {
-    const reader = response.body.getReader();
+  const reader = response.body.getReader();
+  try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -185,21 +182,19 @@ async function readBoundedResponse(response, maximumResponseBytes, rpcMethod) {
       }
       chunks.push(Buffer.from(value));
     }
-  } else {
-    const value = Buffer.from(await response.arrayBuffer());
-    byteLength = value.byteLength;
-    chunks.push(value);
+  } finally {
+    reader.releaseLock();
   }
-  const bytes = Buffer.concat(chunks, byteLength);
-  if (bytes.byteLength > maximumResponseBytes) throw responseRejected("response_too_large", rpcMethod);
-  return bytes;
+  return Buffer.concat(chunks, byteLength);
 }
 
-function retryAfterMilliseconds(value, nowMilliseconds) {
+function retryAfterMilliseconds(value, nowMilliseconds, remainingRetryDelay) {
   if (value === null || value === undefined) return null;
   if (/^[0-9]+$/.test(value)) {
-    const milliseconds = Number(value) * 1000;
-    return Number.isSafeInteger(milliseconds) ? milliseconds : null;
+    const seconds = Number(value);
+    // Keep over-budget delays distinct from an absent or invalid header.
+    if (seconds > Math.floor(remainingRetryDelay / 1_000)) return Number.POSITIVE_INFINITY;
+    return seconds * 1_000;
   }
   const target = Date.parse(value);
   return Number.isFinite(target) ? Math.max(0, target - nowMilliseconds) : null;
@@ -272,15 +267,7 @@ export class RpcClient {
   }
 
   #backoff(attempt) {
-    return Math.min(
-      Math.max(1000, this.requestDelayMilliseconds) * (2 ** (attempt - 1)),
-      this.maximumRpcRetryDelayMilliseconds,
-    );
-  }
-
-  async #retry(attempt, failure, milliseconds = this.#backoff(attempt)) {
-    if (attempt === this.maximumRpcAttempts) throw endpointUnavailable(failure);
-    await this.sleep(milliseconds, this.signal);
+    return Math.max(1000, this.requestDelayMilliseconds) * (2 ** (attempt - 1));
   }
 
   async #execute(requests, batch) {
@@ -290,6 +277,14 @@ export class RpcClient {
     }
     const payload = batch ? requests.map(requestEnvelope) : requestEnvelope(requests[0]);
     const body = JSON.stringify(payload);
+    let remainingRetryDelay = this.maximumRpcRetryDelayMilliseconds;
+    const retry = async (attempt, failure, milliseconds = this.#backoff(attempt)) => {
+      if (attempt === this.maximumRpcAttempts || milliseconds > remainingRetryDelay) {
+        throw endpointUnavailable(failure);
+      }
+      remainingRetryDelay -= milliseconds;
+      await this.sleep(milliseconds, this.signal);
+    };
     for (let attempt = 1; attempt <= this.maximumRpcAttempts; attempt += 1) {
       this.signal?.throwIfAborted();
       await this.#pace();
@@ -306,7 +301,7 @@ export class RpcClient {
         });
       } catch (error) {
         this.signal?.throwIfAborted();
-        await this.#retry(attempt, endpointFailure("transport_unavailable", rpcMethod));
+        await retry(attempt, endpointFailure("transport_unavailable", rpcMethod));
         continue;
       }
       if (!response.ok) {
@@ -318,12 +313,12 @@ export class RpcClient {
           throw responseRejected("http_rejected", rpcMethod, { httpStatus: response.status });
         }
         const failure = endpointFailure("http_unavailable", rpcMethod, { httpStatus: response.status });
-        const retryAfter = retryAfterMilliseconds(response.headers?.get?.("retry-after"), this.now());
-        const retryDelay = retryAfter ?? this.#backoff(attempt);
-        if (retryDelay > this.maximumRpcRetryDelayMilliseconds) {
-          throw endpointUnavailable(failure);
-        }
-        await this.#retry(attempt, failure, retryDelay);
+        const retryAfter = retryAfterMilliseconds(
+          response.headers?.get?.("retry-after"),
+          this.now(),
+          remainingRetryDelay,
+        );
+        await retry(attempt, failure, retryAfter ?? undefined);
         continue;
       }
       let bytes;
@@ -332,7 +327,7 @@ export class RpcClient {
       } catch (error) {
         this.signal?.throwIfAborted();
         if (error instanceof RpcResponseRejectedError) throw error;
-        await this.#retry(attempt, endpointFailure("transport_unavailable", rpcMethod));
+        await retry(attempt, endpointFailure("transport_unavailable", rpcMethod));
         continue;
       }
       let value;
@@ -344,7 +339,7 @@ export class RpcClient {
       const validated = validateRpcResponse(value, requests, batch);
       if (validated.unavailable !== undefined) throw endpointUnavailable(validated.unavailable);
       if (validated.retryable !== undefined) {
-        await this.#retry(attempt, validated.retryable);
+        await retry(attempt, validated.retryable);
         continue;
       }
       return validated.results;

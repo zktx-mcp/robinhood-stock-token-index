@@ -41,7 +41,7 @@ node cli.mjs read \
   --month "$OWNER_MONTH" \
   --resolution 1h \
   --store github \
-  --repository zktx-mcp/robinhood-token-index
+  --repository zktx-mcp/robinhood-stock-token-index
 ```
 
 The caller's clock does not determine an owner month. The selected base-state
@@ -69,7 +69,7 @@ To verify every selected logical file in the complete public root instead:
 ```bash
 node cli.mjs verify \
   --store github \
-  --repository zktx-mcp/robinhood-token-index
+  --repository zktx-mcp/robinhood-stock-token-index
 ```
 
 Both commands print one JSON result:
@@ -147,7 +147,7 @@ Collect to GitHub Releases:
 GITHUB_TOKEN='...' \
 node cli.mjs collect \
   --store github \
-  --repository zktx-mcp/robinhood-token-index
+  --repository zktx-mcp/robinhood-stock-token-index
 ```
 
 Run at most one mutating `collect` or `repair` operation at a time for the same
@@ -474,6 +474,12 @@ action repeats the fixed RPC collection and encoding. An existing remote asset
 is reused only when its complete bytes equal the independently regenerated
 bytes and the regenerated publication record matches exactly.
 
+To resume a pending manual repair before root selection, use the recorded
+asset, PoolId, exact block and UTC bounds, and the same market configuration.
+An incompatible request preserves the pending publication. If the repair's
+next root is already selected and the publication record remains, retrying
+the same repair completes cleanup without another RPC read or publication.
+
 GitHub can expose an unfinished upload as `starter` or `open` and can report a
 non-zero byte count before that upload is complete. The storage adapter
 normalizes either provider state to `incomplete`. Incomplete assets are never
@@ -485,8 +491,8 @@ invalidate that root or its complete referenced assets.
 
 The public catalog Release and its unauthenticated API endpoint are:
 
-- [market-data-catalog Release](https://github.com/zktx-mcp/robinhood-token-index/releases/tag/market-data-catalog)
-- [market-data-catalog API](https://api.github.com/repos/zktx-mcp/robinhood-token-index/releases/tags/market-data-catalog)
+- [market-data-catalog Release](https://github.com/zktx-mcp/robinhood-stock-token-index/releases/tag/market-data-catalog)
+- [market-data-catalog API](https://api.github.com/repos/zktx-mcp/robinhood-stock-token-index/releases/tags/market-data-catalog)
 
 Keep one root fixed for an entire multi-file read:
 

@@ -97,15 +97,16 @@ async function executeDurablePhase({
       store,
     });
   signal?.throwIfAborted();
-  if (recording.status === "unchanged") {
-    return Object.freeze({
-      phase: completed.result.phase,
-      selectedEndpointIndex: completed.selectedEndpointIndex,
-      status: "unchanged",
-    });
-  }
   let published;
   try {
+    if (recording.status === "unchanged") {
+      if (pendingPublicationRecord !== null) throw new PendingPublicationMismatchError();
+      return Object.freeze({
+        phase: completed.result.phase,
+        selectedEndpointIndex: completed.selectedEndpointIndex,
+        status: "unchanged",
+      });
+    }
     published = await publishMarketDataRecording({
       admittedConfiguration,
       maximumBytes: maximumMarketDataAssetBytes,
@@ -262,27 +263,25 @@ export async function runMarketDataRepairOperation({
   store,
 }) {
   signal?.throwIfAborted();
-  let recovery = await recoverMarketDataPublication({
+  const recovery = await recoverMarketDataPublication({
     admittedConfiguration,
     maximumBytes: maximumMarketDataAssetBytes,
+    repair,
     signal,
     store,
   });
-  if (recovery.status === "replay_required") {
-    if (recovery.publicationRecord.phase === "current") {
-      throw new Error("Pending current publication must be completed by collect before repair.");
-    }
-    recovery = await abortMarketDataPublication({
-      admittedConfiguration,
-      maximumBytes: maximumMarketDataAssetBytes,
-      signal,
-      store,
+  if (recovery.completedRepair === true) {
+    return Object.freeze({
+      phases: Object.freeze([]),
+      recovery: Object.freeze({ status: recovery.status }),
     });
   }
   const selected = await reader(admittedConfiguration, store).selection();
   if (selected === null) throw new Error("Repair requires selected market data.");
+  const pendingPublicationRecord = recovery.status === "replay_required" ? recovery.publicationRecord : null;
   const prepared = await preparePhase({
     admittedConfiguration,
+    fixedFinalizedBlock: pendingPublicationRecord?.finalizedBlock,
     onEndpointFailure,
     prepareSharedPhase,
     repair,
@@ -291,11 +290,12 @@ export async function runMarketDataRepairOperation({
     signal,
   });
   if (prepared.phase !== "repair") throw new Error("Prepared repair phase is invalid.");
+  if (pendingPublicationRecord !== null) requireReplayPlan(prepared, pendingPublicationRecord);
   const phase = await executeDurablePhase({
     admittedConfiguration,
     executeSharedPhase,
     onEndpointFailure,
-    pendingPublicationRecord: null,
+    pendingPublicationRecord,
     preparedPhase: prepared,
     rpcClients,
     selected,

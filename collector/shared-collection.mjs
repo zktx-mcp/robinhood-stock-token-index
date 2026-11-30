@@ -578,12 +578,42 @@ function createPageAdmission({
     configuration,
     identities: createSwapPositionIdentities(),
     prepared,
-    positions: new Set(),
+    positionsByBlock: new Map(),
     rpc,
     signal,
     sources,
     workByPoolId,
   };
+}
+
+function admitBlockLogPosition(position, positionsByBlock) {
+  const { blockNumber, logIndex, transactionIndex } = position;
+  let block = positionsByBlock.get(blockNumber);
+  if (block === undefined) {
+    block = { logIndexes: new Set(), transactionRanges: new Map() };
+    positionsByBlock.set(blockNumber, block);
+  }
+  if (block.logIndexes.has(logIndex)) throw rejectRpc("response_result_invalid", rpcMethods.getLogs);
+  block.logIndexes.add(logIndex);
+  const range = block.transactionRanges.get(transactionIndex);
+  if (range === undefined) {
+    block.transactionRanges.set(transactionIndex, { first: logIndex, last: logIndex });
+  } else {
+    range.first = Math.min(range.first, logIndex);
+    range.last = Math.max(range.last, logIndex);
+  }
+  return block;
+}
+
+function requireBlockLogOrder(blocks) {
+  for (const { transactionRanges } of blocks) {
+    const transactions = [...transactionRanges].sort(([left], [right]) => left - right);
+    let previousLast = -1;
+    for (const [, range] of transactions) {
+      if (previousLast >= range.first) throw rejectRpc("response_result_invalid", rpcMethods.getLogs);
+      previousLast = range.last;
+    }
+  }
 }
 
 async function admitPage(page, state) {
@@ -606,18 +636,15 @@ async function admitPage(page, state) {
   }
   const decodedEntries = [];
   const expectations = new Map();
+  const changedBlocks = new Set();
   for (const swap of admitted) {
     const source = state.sources.get(swap.poolId);
     if (source === undefined) throw new TypeError("Shared plan PoolId has no admitted source.");
     const decoded = admitRpc(rpcMethods.getLogs, () => decodeAdmittedSwap(swap, source.source));
-    const positionKey = `${decoded.blockNumber}:${decoded.swapPosition.transactionIndex}:${decoded.swapPosition.logIndex}`;
-    if (state.positions.has(positionKey)) {
-      throw rejectRpc("response_result_invalid", rpcMethods.getLogs);
-    }
     admitRpc(rpcMethods.getLogs, () => (
       admitSwapPositionIdentity(decoded.swapPosition, state.identities, "Shared Swap logs")
     ));
-    state.positions.add(positionKey);
+    changedBlocks.add(admitBlockLogPosition(decoded.swapPosition, state.positionsByBlock));
     const blockKey = decoded.blockNumber.toString();
     const knownBlock = state.blocks.get(blockKey);
     if (knownBlock !== undefined && knownBlock.hash !== decoded.blockHash) {
@@ -628,6 +655,7 @@ async function admitPage(page, state) {
     }
     decodedEntries.push(decoded);
   }
+  requireBlockLogOrder(changedBlocks);
   const headers = expectations.size === 0
     ? new Map()
     : await state.rpc.getBlockHeaders(

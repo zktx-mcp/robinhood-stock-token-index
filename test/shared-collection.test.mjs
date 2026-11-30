@@ -86,6 +86,7 @@ test("one undivided request covers all PoolIds before capacity-only PoolId split
     baseAmountRaw: 10n ** 18n,
     quoteAmountRaw: BigInt(index + 1) * 1_000_000n,
     transactionIndex: index,
+    logIndex: index,
   }));
   const completed = await collectSharedPhase({
     admittedConfiguration,
@@ -162,6 +163,7 @@ test("endpoint fallback discards a partial history attempt and repeats the exact
       baseAmountRaw: 10n ** 18n,
       quoteAmountRaw: 3_000_000n,
       transactionIndex: 1,
+      logIndex: 2,
     }),
   ];
   const failures = [];

@@ -29,6 +29,7 @@ import {
 import { StoredDataIntegrityError } from "../storage/storage-error.mjs";
 import { parseMarketDataLogicalId } from "./market-data-file-identity.mjs";
 import { verifyMarketDataMonths } from "./market-data-verifier.mjs";
+import { validateSharedCollectionRepair } from "./shared-collection-plan.mjs";
 
 export class PendingPublicationMismatchError extends Error {
   constructor() {
@@ -388,7 +389,23 @@ async function validateExactStorageMutation({ pending, recording, store }) {
   }
 }
 
-export async function recoverMarketDataPublication({ admittedConfiguration, store, maximumBytes, signal }) {
+async function matchesRecordedRepair({ archive, repair, record, selected }) {
+  const [range] = record.ranges;
+  if (selected === null || record.ranges.length !== 1 || range.poolIds.length !== 1) {
+    throw new StoredDataIntegrityError();
+  }
+  const base = await archive.baseState(selected, repair.baseCurrencyAddress);
+  const requested = validateSharedCollectionRepair(repair, {
+    baseCurrencies: base === null ? {} : { [repair.baseCurrencyAddress]: base.value },
+  });
+  return requested.poolId === range.poolIds[0]
+    && requested.fromBlock === range.fromBlock
+    && requested.untilBlock === range.untilBlock
+    && requested.fromTimestamp === range.fromTimestamp
+    && requested.untilTimestamp === range.untilTimestamp;
+}
+
+export async function recoverMarketDataPublication({ admittedConfiguration, store, maximumBytes, signal, repair = null }) {
   throwIfCancelled(signal);
   const pending = await store.readMarketDataPublication();
   if (pending.status === "absent") return Object.freeze({ status: "absent" });
@@ -398,7 +415,8 @@ export async function recoverMarketDataPublication({ admittedConfiguration, stor
     return Object.freeze({ status: "incomplete_removed" });
   }
   const record = decodePublication(pending.bytes, maximumBytes);
-  const selected = await selectedRoot(admittedConfiguration.configuration, store, maximumBytes);
+  const archive = reader(admittedConfiguration.configuration, store, maximumBytes);
+  const selected = await archive.selectedRoot();
   const previousSelected = record.previousRoot === null
     ? selected === null
     : selected !== null && sameIdentity(selected.identity, record.previousRoot);
@@ -406,7 +424,17 @@ export async function recoverMarketDataPublication({ admittedConfiguration, stor
   if (previousSelected) {
     if (selected !== null && !sameValue(selected.root.assets, record.previousAssets)) throw new StoredDataIntegrityError();
     validatePendingOutsidePrevious(record);
-    if (record.configurationSha256 !== admittedConfiguration.sha256) {
+    if (repair !== null) {
+      if (record.phase !== "repair") {
+        throw new Error(`Pending ${record.phase} publication must be handled by collect before repair.`);
+      }
+      if (record.configurationSha256 !== admittedConfiguration.sha256) {
+        throw new Error("Pending repair publication uses a different market-data configuration.");
+      }
+      if (!await matchesRecordedRepair({ archive, repair, record, selected })) {
+        throw new Error("The requested repair differs from the pending publication.");
+      }
+    } else if (record.configurationSha256 !== admittedConfiguration.sha256) {
       await removeAll(store, [record.nextRoot, ...record.newAssets], { allowIncomplete: true }, signal);
       throwIfCancelled(signal);
       await store.removeMarketDataAsset(pending.identity);
@@ -420,6 +448,8 @@ export async function recoverMarketDataPublication({ admittedConfiguration, stor
   }
   if (!nextSelected) throw new StoredDataIntegrityError();
   validatePublicationEquation(record, selected.root, admittedConfiguration.configuration);
+  const completedRepair = repair !== null && record.phase === "repair"
+    && await matchesRecordedRepair({ archive, repair, record, selected });
   await verifyRemoteSelectionTransition({
     configuration: admittedConfiguration.configuration,
     maximumBytes,
@@ -439,7 +469,7 @@ export async function recoverMarketDataPublication({ admittedConfiguration, stor
   await removeAll(store, record.supersededAssets, { allowIncomplete: true }, signal);
   throwIfCancelled(signal);
   await store.removeMarketDataAsset(pending.identity);
-  return Object.freeze({ status: "next_selected" });
+  return Object.freeze({ status: "next_selected", ...(completedRepair ? { completedRepair } : {}) });
 }
 
 export async function abortMarketDataPublication({ admittedConfiguration, store, maximumBytes, signal }) {

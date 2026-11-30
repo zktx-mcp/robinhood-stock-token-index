@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { RpcEndpointUnavailableError, RpcResponseRejectedError } from "../collector/rpc-endpoint.mjs";
+import { gzipSync } from "node:zlib";
+import { marketDataRpcLimits, RpcEndpointUnavailableError, RpcResponseRejectedError } from "../collector/rpc-endpoint.mjs";
 import { RpcClient } from "../collector/rpc-client.mjs";
 
 function clientOptions(overrides = {}) {
@@ -169,6 +170,38 @@ test("the RPC client stops reading beyond the response byte boundary", async () 
   await assert.rejects(client.verifyChain(0x1237), (error) => (
     error instanceof RpcResponseRejectedError && error.reason === "response_too_large"
   ));
+});
+
+test("the RPC client limits the decoded stream rather than its encoded Content-Length", async () => {
+  const limit = marketDataRpcLimits.maximumResponseBytes;
+  const envelope = JSON.stringify({ jsonrpc: "2.0", id: 1, result: [] });
+  const decoded = Buffer.from(envelope.padEnd(limit, " "));
+  const compressedBytes = gzipSync(decoded, { level: 0 }).byteLength;
+  assert.ok(compressedBytes > limit);
+  const compressed = new RpcClient(clientOptions({
+    maximumResponseBytes: limit,
+    fetchImplementation: async () => new Response(decoded, {
+      headers: { "content-encoding": "gzip", "content-length": String(compressedBytes) },
+    }),
+  }));
+  assert.deepEqual(await compressed.getLogs(logRequest), []);
+
+  let cancelled = false;
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(decoded);
+      controller.enqueue(Buffer.from(" "));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const oversized = new RpcClient(clientOptions({
+    maximumResponseBytes: limit,
+    fetchImplementation: async () => new Response(body),
+  }));
+  await assert.rejects(oversized.getLogs(logRequest), { reason: "response_too_large" });
+  assert.equal(cancelled, true);
 });
 
 test("the RPC transport uses the configured HTTPS URL with redirects disabled", async () => {
@@ -377,6 +410,113 @@ test("the RPC client bounds repeated transient failures", async () => {
   });
   assert.equal(attempts, 3);
   assert.deepEqual(waits, [1000, 1, 2000, 1]);
+});
+
+test("backoff and Retry-After share one retry budget for each RPC request", async () => {
+  const scenarios = [
+    {
+      async respond(_attempt, id) {
+        return Response.json({ jsonrpc: "2.0", id, error: { code: -32000, message: "unavailable" } });
+      },
+      calls: 6,
+      waits: [1500, 3000, 6000, 12000, 24000],
+    },
+    {
+      async respond() {
+        return new Response(null, { status: 429, headers: { "retry-after": "60" } });
+      },
+      calls: 2,
+      waits: [60000],
+    },
+    {
+      async respond(attempt, id) {
+        if (attempt === 1) throw new TypeError("offline");
+        if (attempt === 2) return new Response(null, { status: 429, headers: { "retry-after": "54" } });
+        return Response.json({ jsonrpc: "2.0", id, error: { code: -32000, message: "unavailable" } });
+      },
+      calls: 3,
+      waits: [1500, 54000],
+    },
+  ];
+  for (const { respond, calls, waits } of scenarios) {
+    let now = 100000;
+    const actualWaits = [];
+    const requests = [];
+    let nextRequestAttempts = 0;
+    const client = new RpcClient(clientOptions({
+      ...marketDataRpcLimits,
+      nowImplementation: () => now,
+      sleepImplementation: async (milliseconds) => {
+        actualWaits.push(milliseconds);
+        now += milliseconds;
+      },
+      fetchImplementation: async (_url, { body }) => {
+        const { id } = JSON.parse(body);
+        if (id === 1) {
+          requests.push(body);
+          return respond(requests.length, id);
+        }
+        nextRequestAttempts += 1;
+        if (nextRequestAttempts === 1) {
+          return new Response(null, { status: 429, headers: { "retry-after": "60" } });
+        }
+        return Response.json({ jsonrpc: "2.0", id, result: [] });
+      },
+    }));
+    await assert.rejects(client.getLogs(logRequest), RpcEndpointUnavailableError);
+    assert.equal(requests.length, calls);
+    assert.equal(new Set(requests).size, 1);
+    assert.deepEqual(actualWaits, waits);
+    now += marketDataRpcLimits.requestDelayMilliseconds;
+    assert.deepEqual(await client.getLogs(logRequest), []);
+    assert.equal(nextRequestAttempts, 2);
+    assert.deepEqual(actualWaits, [...waits, 60000]);
+  }
+});
+
+test("Retry-After is honored even when its duration cannot be stored in milliseconds", async (t) => {
+  const cases = [
+    { header: "60", wait: 60000 },
+    { header: "61", wait: null },
+    { header: "9007199254741", wait: null },
+    { header: undefined, wait: 1500 },
+    { header: "not a date", wait: 1500 },
+  ];
+  for (const { header, wait } of cases) {
+    await t.test(header ?? "no header", async () => {
+      let now = 100000;
+      const requests = [];
+      const waits = [];
+      const client = new RpcClient(clientOptions({
+        ...marketDataRpcLimits,
+        nowImplementation: () => now,
+        sleepImplementation: async (milliseconds) => {
+          waits.push(milliseconds);
+          now += milliseconds;
+        },
+        fetchImplementation: async (_url, { body }) => {
+          requests.push(body);
+          if (requests.length === 1) {
+            const headers = header === undefined ? {} : { "retry-after": header };
+            return new Response(null, { status: 429, headers });
+          }
+          return Response.json({ jsonrpc: "2.0", id: JSON.parse(body).id, result: [] });
+        },
+      }));
+      if (wait === null) {
+        await assert.rejects(client.getLogs(logRequest), (error) => (
+          error instanceof RpcEndpointUnavailableError && error.reason === "http_unavailable" && error.httpStatus === 429
+        ));
+        assert.equal(requests.length, 1);
+        assert.deepEqual(waits, []);
+      } else {
+        assert.deepEqual(await client.getLogs(logRequest), []);
+        assert.equal(requests.length, 2);
+        assert.equal(requests[0], requests[1]);
+        assert.deepEqual(waits, [wait]);
+      }
+    });
+  }
 });
 
 test("all server-side HTTP failures receive the configured retries", async () => {
