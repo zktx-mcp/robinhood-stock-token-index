@@ -171,6 +171,18 @@ test("the RPC client stops reading beyond the response byte boundary", async () 
   ));
 });
 
+test("the RPC transport uses the configured HTTPS URL with redirects disabled", async () => {
+  const requests = [];
+  const client = new RpcClient(clientOptions({
+    fetchImplementation: async (url, options) => {
+      requests.push({ url, redirect: options.redirect });
+      return Response.json({ jsonrpc: "2.0", id: 1, result: rpcBlock(1) });
+    },
+  }));
+  assert.deepEqual(await client.getBlock("finalized"), admittedBlock(1));
+  assert.deepEqual(requests, [{ url: "https://rpc.example/", redirect: "error" }]);
+});
+
 test("the RPC client retries a 429 with the same request and honors Retry-After", async () => {
   const bodies = [];
   const waits = [];

@@ -297,6 +297,7 @@ export class RpcClient {
       try {
         response = await this.fetch(this.#url, {
           method: "POST",
+          redirect: "error",
           headers: { "content-type": "application/json" },
           body,
           signal: this.signal

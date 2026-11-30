@@ -158,8 +158,9 @@ exact UTC minute offsets are defined in
 [`.github/workflows/usdg-market-data.yml`](.github/workflows/usdg-market-data.yml). Scheduled runs
 never invoke `repair`.
 
-The fixed primary RPC is `https://rpc.mainnet.chain.robinhood.com`. Optional
-fallbacks are complete secret URLs in this order:
+The fixed primary RPC is `https://rpc.mainnet.chain.robinhood.com`. RPC
+requests refuse redirects. Optional fallbacks are direct HTTPS secret URLs in
+this order:
 
 ```text
 INDEX_RPC_FALLBACK_URL_0
