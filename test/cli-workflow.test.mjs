@@ -108,6 +108,19 @@ test("the configured workflow schedules shared collection and publishes only to 
     assert.deepEqual([...source.matchAll(/- cron: "([^"]+)"/g)].map((match) => match[1]), ["8,23,38,53 * * * *"]);
     assert.match(source, /INDEX_RPC_FALLBACK_URL_0: \$\{\{ secrets\.INDEX_RPC_FALLBACK_URL_0 \}\}/);
     assert.match(source, /INDEX_RPC_FALLBACK_URL_1: \$\{\{ secrets\.INDEX_RPC_FALLBACK_URL_1 \}\}/);
+    assert.match(source, /scheduler_slot:\n +description: [^\n]+\n +required: false\n +type: string/u);
+    assert.match(source, /format\('Scheduled collect \{0\}', inputs\.scheduler_slot\)/u);
+    assert.match(source, /vars\.INDEX_COLLECT_SCHEDULER == '' \|\| vars\.INDEX_COLLECT_SCHEDULER == 'native'/u);
+    assert.match(source, /github\.actor_id != vars\.INDEX_SCHEDULER_ACTOR_ID && !inputs\.scheduler_slot/u);
+    assert.match(source, /vars\.INDEX_SCHEDULER_ACTOR_ID != '' && github\.actor_id == vars\.INDEX_SCHEDULER_ACTOR_ID/u);
+    assert.match(source, /inputs\.scheduler_slot && inputs\.operation == 'collect' &&\s*vars\.INDEX_COLLECT_SCHEDULER == 'external'/u);
+    assert.match(source, /github\.ref == format\('refs\/heads\/\{0\}', github\.event\.repository\.default_branch\)/u);
+    assert.match(source, /- name: Check scheduled collection ref\n +if: github\.event_name == 'workflow_dispatch' && inputs\.scheduler_slot/u);
+    assert.match(source, /DEFAULT_BRANCH: \$\{\{ github\.event\.repository\.default_branch \}\}/u);
+    assert.match(source, /\[\[ "\$GITHUB_REF" != "refs\/heads\/\$DEFAULT_BRANCH" \]\]/u);
+    assert.match(source, /- name: Check scheduled collection time\n +if: github\.event_name == 'workflow_dispatch' && inputs\.scheduler_slot/u);
+  } else {
+    assert.match(source, /github\.event_name == 'workflow_dispatch' \|\| github\.event_name == 'schedule'/);
   }
   assert.match(source, /node cli\.mjs collect --store github/);
   assert.match(source, /node cli\.mjs repair/);
@@ -116,7 +129,6 @@ test("the configured workflow schedules shared collection and publishes only to 
   assert.deepEqual(destinations, ['"${INDEX_REPOSITORY}"', '"${INDEX_REPOSITORY}"']);
   assert.match(source, /GITHUB_TOKEN: \$\{\{ github\.token \}\}/);
   assert.doesNotMatch(source, /--pair|--group|--schedule|targetKind|targetId/);
-  assert.match(source, /github\.event_name == 'workflow_dispatch' \|\| github\.event_name == 'schedule'/);
   assert.match(source, /EVENT_NAME: \$\{\{ github\.event_name \}\}/);
   assert.match(source, /"\$\{EVENT_NAME\}" == "schedule" \|\| "\$\{MANUAL_OPERATION\}" == "collect"/);
   assert.match(source, /cancel-in-progress: false/);

@@ -1,4 +1,8 @@
 name: USDG market data
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && vars.INDEX_SCHEDULER_ACTOR_ID != ''
+      && github.actor_id == vars.INDEX_SCHEDULER_ACTOR_ID && inputs.operation == 'collect' && inputs.scheduler_slot
+      && format('Scheduled collect {0}', inputs.scheduler_slot) || '' }}
 
 on:
   workflow_dispatch:
@@ -10,6 +14,10 @@ on:
         options:
           - collect
           - repair
+      scheduler_slot:
+        description: Scheduled collection identifier (leave empty for manual operations)
+        required: false
+        type: string
       baseCurrencyAddress:
         description: Repair base currency address
         required: false
@@ -64,7 +72,15 @@ jobs:
         run: npm test
 
   operate:
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    if: >-
+      (github.event_name == 'schedule' &&
+        (vars.INDEX_COLLECT_SCHEDULER == '' || vars.INDEX_COLLECT_SCHEDULER == 'native')) ||
+      (github.event_name == 'workflow_dispatch' &&
+        ((github.actor_id != vars.INDEX_SCHEDULER_ACTOR_ID && !inputs.scheduler_slot) ||
+          (vars.INDEX_SCHEDULER_ACTOR_ID != '' && github.actor_id == vars.INDEX_SCHEDULER_ACTOR_ID &&
+           inputs.scheduler_slot && inputs.operation == 'collect' &&
+           vars.INDEX_COLLECT_SCHEDULER == 'external' &&
+           github.ref == format('refs/heads/{0}', github.event.repository.default_branch))))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -76,6 +92,17 @@ jobs:
     env:
       INDEX_REPOSITORY: ${{ github.repository }}
     steps:
+      - name: Check scheduled collection ref
+        if: github.event_name == 'workflow_dispatch' && inputs.scheduler_slot
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "Scheduled collection must target the default branch." >&2
+            exit 1
+          fi
+
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -87,6 +114,22 @@ jobs:
 
       - name: Install dependencies
         run: npm ci --ignore-scripts
+
+      - name: Check scheduled collection time
+        if: github.event_name == 'workflow_dispatch' && inputs.scheduler_slot
+        shell: bash
+        env:
+          SCHEDULER_SLOT: ${{ inputs.scheduler_slot }}
+        run: |
+          node --input-type=module <<'NODE'
+          const slot = process.env.SCHEDULER_SLOT;
+          const time = new Date(slot);
+          if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00Z$/u.test(slot) ||
+              !Number.isFinite(time.getTime()) || time.toISOString().replace(/\.000Z$/u, 'Z') !== slot) {
+            console.error('Scheduled collection requires a valid UTC minute timestamp.');
+            process.exitCode = 1;
+          }
+          NODE
 
       - name: Run market-data operation
         env:

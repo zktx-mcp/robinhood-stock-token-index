@@ -58,6 +58,25 @@ export function compareRational(left, right) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+const swapAmountBits = 128;
+export const maximumSwapAmountMagnitude = 1n << BigInt(swapAmountBits - 1);
+const maximumPositiveSwapAmount = maximumSwapAmountMagnitude - 1n;
+export const maximumCombinedSwapAmount = maximumSwapAmountMagnitude + maximumPositiveSwapAmount;
+
+export function maximumSwapAmountMultiplier(baseAmount, quoteAmount) {
+  const minimum = (a, b) => a < b ? a : b;
+  const baseNegative = minimum(maximumSwapAmountMagnitude / baseAmount, maximumPositiveSwapAmount / quoteAmount);
+  const quoteNegative = minimum(maximumPositiveSwapAmount / baseAmount, maximumSwapAmountMagnitude / quoteAmount);
+  return baseNegative > quoteNegative ? baseNegative : quoteNegative;
+}
+
+export function swapExecutionPrice(baseAmount, quoteAmount, baseDecimals, quoteDecimals) {
+  return rational(
+    quoteAmount * 10n ** BigInt(baseDecimals),
+    baseAmount * 10n ** BigInt(quoteDecimals),
+  );
+}
+
 function swapPosition(log, blockNumber) {
   const transactionIndex = parseHexQuantity(log.transactionIndex, "Swap transaction index");
   const logIndex = parseHexQuantity(log.logIndex, "Swap log index");
@@ -126,8 +145,8 @@ export function admitSwapLog(log, { poolManager, swapTopic }) {
   const swapPositionValue = swapPosition(log, logBlockNumber);
   if (!isCanonicalHexData(log.data, 192)) throw new Error("Swap data must contain six ABI words.");
 
-  const amount0 = signedWord(word(log.data, 0), 128);
-  const amount1 = signedWord(word(log.data, 1), 128);
+  const amount0 = signedWord(word(log.data, 0), swapAmountBits);
+  const amount1 = signedWord(word(log.data, 1), swapAmountBits);
   const sqrtPriceX96 = unsignedWord(word(log.data, 2), 160);
   const liquidity = unsignedWord(word(log.data, 3), 128);
   const tick = signedWord(word(log.data, 4), 24);
@@ -171,10 +190,7 @@ export function decodeAdmittedSwap(admitted, sourceValue) {
   const baseAmount = absolute(source.baseIsCurrency0 ? admitted.amount0 : admitted.amount1);
   const quoteAmount = absolute(source.baseIsCurrency0 ? admitted.amount1 : admitted.amount0);
   decoded.trade = {
-    price: rational(
-      quoteAmount * 10n ** BigInt(source.baseDecimals),
-      baseAmount * 10n ** BigInt(source.quoteDecimals),
-    ),
+    price: swapExecutionPrice(baseAmount, quoteAmount, source.baseDecimals, source.quoteDecimals),
     baseAmountRaw: baseAmount.toString(),
     quoteAmountRaw: quoteAmount.toString(),
   };

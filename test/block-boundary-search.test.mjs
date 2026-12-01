@@ -13,6 +13,7 @@ function searchFixture({ timestampAt, availableFrom = 0n, rejectedBlock }) {
     hash: `0x${(number + 1n).toString(16).padStart(64, "0")}`,
     timestampSeconds: timestampAt(number),
   });
+  let elapsed = 0n;
   const rpc = new RpcClient({
     url: "https://rpc.example",
     requestDelayMilliseconds: 1,
@@ -20,7 +21,8 @@ function searchFixture({ timestampAt, availableFrom = 0n, rejectedBlock }) {
     maximumResponseBytes: 4_096,
     maximumRpcAttempts: 3,
     maximumRpcRetryDelayMilliseconds: 10_000,
-    sleepImplementation: async () => {},
+    elapsedNowImplementation: () => elapsed,
+    sleepImplementation: async (milliseconds) => { elapsed += BigInt(milliseconds) * 1_000_000n; },
     fetchImplementation: async (_url, { body }) => {
       const { id, method, params } = JSON.parse(body);
       assert.equal(method, "eth_getBlockByNumber");

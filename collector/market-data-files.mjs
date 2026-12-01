@@ -1,3 +1,4 @@
+import { canAllocateCandleVolumes, hasMinimumUnpricedSwapVolumes } from "./candle-volume-allocation.mjs";
 import { decodeArtifact, encodeArtifact, isSha256Hex, sha256Hex } from "./canonical.mjs";
 import {
   candleResolutionCatalog,
@@ -24,6 +25,14 @@ import {
 } from "./market-data-file-identity.mjs";
 import { validateMarketDataCandleSequence } from "./market-data-candle.mjs";
 import { admitPoolKey } from "./pool-key.mjs";
+import {
+  compareRational,
+  maximumCombinedSwapAmount,
+  maximumSwapAmountMagnitude,
+  maximumSwapAmountMultiplier,
+  rational,
+  swapExecutionPrice,
+} from "./swap.mjs";
 import { parseUtcInstant, validateUtcDay, validateUtcMonth } from "./utc-time.mjs";
 
 const unsignedDecimalPattern = /^(?:0|[1-9][0-9]*)$/u;
@@ -376,6 +385,99 @@ export function validatePublicationRecord(value) {
   return value;
 }
 
+function requiredTradePrices(candle, trades) {
+  if (compareRational(candle.low, candle.high) === 0) {
+    return [{ price: candle.open, count: trades }];
+  }
+  const prices = new Map();
+  function requirePrice(price) {
+    const key = `${price.numerator}/${price.denominator}`;
+    const entry = prices.get(key);
+    if (entry === undefined) prices.set(key, { price, count: 1n });
+    else entry.count += 1n;
+  }
+
+  requirePrice(candle.open);
+  requirePrice(candle.close);
+  for (const extreme of [candle.low, candle.high]) {
+    if (compareRational(extreme, candle.open) !== 0 && compareRational(extreme, candle.close) !== 0) requirePrice(extreme);
+  }
+  return prices.values();
+}
+
+function validateCandleExecutionVolumes(value, configuration) {
+  const base = configuration.bases.find(({ baseCurrencyAddress }) => baseCurrencyAddress === value.baseCurrencyAddress);
+  if (base === undefined) throw new Error("Candle base currency is not configured.");
+  const baseUnit = 10n ** BigInt(base.decimals);
+  const quoteUnit = 10n ** BigInt(configuration.quoteDecimals);
+  for (const candle of value.candles) {
+    const trades = BigInt(candle.tradeCount);
+    const baseVolume = BigInt(candle.baseVolumeRaw);
+    const quoteVolume = BigInt(candle.quoteVolumeRaw);
+    const maximumVolume = trades * maximumSwapAmountMagnitude;
+    if (baseVolume > maximumVolume || quoteVolume > maximumVolume || baseVolume + quoteVolume > trades * maximumCombinedSwapAmount) {
+      throw new Error("Candle volume exceeds the limits of its Swap count.");
+    }
+    const average = swapExecutionPrice(baseVolume, quoteVolume, base.decimals, configuration.quoteDecimals);
+    const flat = compareRational(candle.low, candle.high) === 0;
+    const comparedWithLow = compareRational(average, candle.low);
+    const comparedWithHigh = compareRational(average, candle.high);
+    if (trades === 1n && (!flat || comparedWithLow !== 0)) {
+      throw new Error("Single-trade candle price does not match its execution volume.");
+    }
+    if (flat ? comparedWithLow !== 0 : comparedWithLow <= 0 || comparedWithHigh >= 0) {
+      throw new Error("Candle volume implies a price outside its feasible range.");
+    }
+
+    let unpriced = trades;
+    let remainingBase = baseVolume;
+    let remainingQuote = quoteVolume;
+    const groups = [];
+    for (const { price, count } of requiredTradePrices(candle, trades)) {
+      const ratio = rational(BigInt(price.numerator) * quoteUnit, BigInt(price.denominator) * baseUnit);
+      const base = BigInt(ratio.denominator);
+      const quote = BigInt(ratio.numerator);
+      const maximumMultiplier = maximumSwapAmountMultiplier(base, quote);
+      if (maximumMultiplier === 0n) throw new Error("Candle price cannot be represented by a Swap.");
+      remainingBase -= count * base;
+      remainingQuote -= count * quote;
+      unpriced -= count;
+      groups.push({ price, base, quote, maximumMultiplier, maximumExtra: count * (maximumMultiplier - 1n) });
+    }
+
+    if (unpriced < 0n) throw new Error("Candle trade count cannot account for its high and low prices.");
+    if (remainingBase < unpriced || remainingQuote < unpriced) {
+      throw new Error("Candle volume is too small for its required trades.");
+    }
+    if (unpriced > 0n) {
+      const low = groups.find(({ price }) => compareRational(price, candle.low) === 0);
+      const high = groups.find(({ price }) => compareRational(price, candle.high) === 0);
+      const lowDifference = remainingQuote * low.base - remainingBase * low.quote;
+      const highDifference = remainingQuote * high.base - remainingBase * high.quote;
+      if (lowDifference < 0n || highDifference > 0n) {
+        throw new Error("Candle volume remaining after its required trades implies an out-of-range price.");
+      }
+      if (lowDifference > 0n && highDifference < 0n) {
+        if (!hasMinimumUnpricedSwapVolumes(low, high, remainingBase, remainingQuote, unpriced)) {
+          throw new Error("Candle volume is too small for trades in its price range.");
+        }
+        continue;
+      }
+
+      // At an extreme, all remaining amounts, including extras for known trades, have that price.
+      const extreme = lowDifference === 0n ? low : high;
+      remainingBase -= unpriced * extreme.base;
+      remainingQuote -= unpriced * extreme.quote;
+      for (const group of groups) {
+        group.maximumExtra = group === extreme ? group.maximumExtra + unpriced * (group.maximumMultiplier - 1n) : 0n;
+      }
+    }
+    if (remainingBase < 0n || remainingQuote < 0n || !canAllocateCandleVolumes(groups, remainingBase, remainingQuote)) {
+      throw new Error("Candle execution volume cannot be allocated among its trades.");
+    }
+  }
+}
+
 function validateLogicalFileIdentity(identity, value, configuration) {
   if (identity.kind === "day") {
     const admitted = validateBaseDayFile(value);
@@ -400,6 +502,7 @@ function validateLogicalFileIdentity(identity, value, configuration) {
       throw new Error("Base state logical identity does not match its contents.");
     }
   }
+  if (identity.kind === "day" || identity.kind === "resolution") validateCandleExecutionVolumes(value, configuration);
   return value;
 }
 

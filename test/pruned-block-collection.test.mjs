@@ -33,7 +33,7 @@ async function collectionFixture(availableFrom, finalizedNumber = finalizedBlock
   const [base] = configuration.bases;
   const tradeBlock = sourceBlock + 135n;
   const trade = marketDataSwapLog({
-    configuration, base, blockNumber: tradeBlock, baseAmountRaw: 10n ** 18n, quoteAmountRaw: 2_000_000_000n,
+    configuration, base, blockNumber: tradeBlock, baseAmountRaw: 10n ** 18n, quoteAmountRaw: 2_000_000_001n,
   });
   const probes = [];
   let logReads = 0;
@@ -63,6 +63,7 @@ async function collectionFixture(availableFrom, finalizedNumber = finalizedBlock
       result: BigInt(filter.fromBlock) <= tradeBlock && tradeBlock <= BigInt(filter.toBlock) ? [trade] : [],
     };
   };
+  let elapsed = 0n;
   const rpc = new RpcClient({
     url: "https://rpc.example",
     requestDelayMilliseconds: 1,
@@ -70,7 +71,8 @@ async function collectionFixture(availableFrom, finalizedNumber = finalizedBlock
     maximumResponseBytes: 16_384,
     maximumRpcAttempts: 1,
     maximumRpcRetryDelayMilliseconds: 1_000,
-    sleepImplementation: async () => {},
+    elapsedNowImplementation: () => elapsed,
+    sleepImplementation: async (milliseconds) => { elapsed += BigInt(milliseconds) * 1_000_000n; },
     fetchImplementation: async (_url, { body }) => {
       const request = JSON.parse(body);
       return Response.json(Array.isArray(request) ? request.map(answer) : answer(request));
@@ -108,7 +110,9 @@ test("a first collection and history fill publish on an RPC without distant bloc
       assert.equal(result.status, "read");
       const candle = result.files.flatMap((file) => file.value.candles)[0];
       assert.equal(candle.intervalStart, `2026-11-29T${start}:00.000Z`);
-      assert.deepEqual(candle.open, { numerator: "2000", denominator: "1" });
+      for (const field of ["open", "high", "low", "close"]) {
+        assert.deepEqual(candle[field], { numerator: "2000000001", denominator: "1000000" });
+      }
       assert.equal(candle.tradeCount, tradeCount);
     }
   } finally {

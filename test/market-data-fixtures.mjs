@@ -72,9 +72,9 @@ export function marketDataCandle({
   intervalStart = "2026-08-14T14:01:00.000Z",
   blockNumber = "36308141",
   open = { numerator: "300", denominator: "1" },
-  high = { numerator: "310", denominator: "1" },
-  low = { numerator: "295", denominator: "1" },
   close = { numerator: "305", denominator: "1" },
+  high = close,
+  low = open,
 } = {}) {
   const intervalEnd = new Date(Date.parse(intervalStart) + 60_000).toISOString();
   return {
@@ -99,7 +99,7 @@ export function marketDataCandle({
     },
     low,
     open,
-    quoteVolumeRaw: "3000000",
+    quoteVolumeRaw: "3025000",
     tradeCount: 2,
   };
 }

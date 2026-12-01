@@ -7,12 +7,17 @@ import test from "node:test";
 import { main } from "../cli.mjs";
 import { decodeArtifact } from "../collector/canonical.mjs";
 import { runMarketDataCollectOperation, runMarketDataRepairOperation } from "../collector/market-data-operation.mjs";
-import { PendingPublicationMismatchError } from "../collector/market-data-publication.mjs";
+import { PendingPublicationMismatchError, recoverMarketDataPublication } from "../collector/market-data-publication.mjs";
+import { nativeEthAddress } from "../collector/market-data-configuration.mjs";
 import { createMarketDataReader } from "../collector/market-data-reader.mjs";
-import { RpcEndpointUnavailableError } from "../collector/rpc-endpoint.mjs";
+import { RpcClient } from "../collector/rpc-client.mjs";
+import { marketDataRpcLimits, RpcEndpointUnavailableError } from "../collector/rpc-endpoint.mjs";
+import { executeSharedCollectionPhase } from "../collector/shared-collection.mjs";
 import { DirectoryStore } from "../storage/directory-store.mjs";
+import { GitHubReleaseStore } from "../storage/github-release-store.mjs";
+import { FakeGitHub } from "./github-storage-fixture.mjs";
 import { decodeRobinhoodFixtureConfiguration, loadRobinhoodFixtureConfiguration, robinhoodProfile, robinhoodRegistry } from "./index-profiles.mjs";
-import { marketDataConfigurationBytes, marketDataSwapLog } from "./market-data-fixtures.mjs";
+import { marketDataBlockHash, marketDataConfigurationBytes, marketDataSwapLog } from "./market-data-fixtures.mjs";
 import { FakeSharedRpc } from "./shared-rpc-fixture.mjs";
 
 const originBlock = 50_000_000n;
@@ -88,20 +93,458 @@ test("the writer admits ordered block positions regardless of response order or 
   const [first, second] = configuration.bases;
   const logs = [
     swap(first, { blockNumber: originBlock + 32n, transactionIndex: 0, logIndex: 2 }),
-    swap(second, { transactionIndex: 1, logIndex: 10 }),
+    swap(second, { transactionIndex: 1, logIndex: 10, baseAmountRaw: 10n ** BigInt(second.decimals) }),
+    swap(second, { transactionIndex: 1, logIndex: 11, baseAmountRaw: 10n ** BigInt(second.decimals), quoteAmountRaw: 2_000_000n }),
     swap(first, { transactionIndex: 0, logIndex: 4 }),
     swap(first, { transactionIndex: 0, logIndex: 2 }),
   ];
   await runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [makeRpc(45, { logs })], store });
-  const read = async (base) => {
+  const read = async (base, resolution = "1m") => {
     const response = await makeReader().readResolution({
-      baseCurrencyAddress: base.baseCurrencyAddress, month: "2026-08", resolution: "1m",
+      baseCurrencyAddress: base.baseCurrencyAddress, month: "2026-08", resolution,
     });
     assert.equal(response.status, "read");
     return response.files.flatMap((file) => file.value.candles);
   };
   assert.deepEqual((await read(first)).map((candle) => candle.tradeCount), [2, 1]);
-  assert.deepEqual((await read(second)).map((candle) => candle.tradeCount), [1]);
+  assert.deepEqual((await read(second)).map((candle) => candle.tradeCount), [2]);
+  const [derived] = await read(second, "15m");
+  assert.equal(derived.sourceCandleCount, 1);
+  assert.equal(derived.tradeCount, "2");
+  assert.deepEqual(derived.low, { numerator: "1", denominator: "1" });
+  assert.deepEqual(derived.high, { numerator: "2", denominator: "1" });
+});
+
+test("the writer rejects inverted block timestamps across pools before publication", async (t) => {
+  const { admittedConfiguration, configuration, store, makeReader, makeRpc, swap } = await operationFixture(t);
+  await runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [makeRpc(30)], store });
+  const previous = (await makeReader().selectedRoot()).identity;
+  const logs = [
+    swap(configuration.bases[0]),
+    swap(configuration.bases[1], { blockNumber: originBlock + 32n }),
+  ];
+  const originSeconds = Date.parse(originTimestamp) / 1_000;
+  const quantity = (number) => `0x${BigInt(number).toString(16)}`;
+  const respond = ({ id, method, params }) => {
+    const envelope = { jsonrpc: "2.0", id };
+    if (method === "eth_chainId") return { ...envelope, result: quantity(configuration.numericChainId) };
+    if (method === "eth_getBlockByNumber") {
+      const number = params[0] === "finalized" ? originBlock + 45n : BigInt(params[0]);
+      const offset = Number(number - originBlock);
+      const seconds = originSeconds + 60 * (offset === 31 ? 32 : offset === 32 ? 31 : offset);
+      return { ...envelope, result: {
+        number: quantity(number), hash: marketDataBlockHash(number), timestamp: quantity(Math.max(0, seconds)),
+      } };
+    }
+    assert.equal(method, "eth_getLogs");
+    const [filter] = params;
+    return { ...envelope, result: logs.filter((log) => (
+      BigInt(filter.fromBlock) <= BigInt(log.blockNumber)
+      && BigInt(log.blockNumber) <= BigInt(filter.toBlock)
+      && filter.topics[1].includes(log.topics[1])
+    )) };
+  };
+  let elapsed = 0n;
+  const rpc = new RpcClient({
+    ...marketDataRpcLimits,
+    url: "https://rpc.example",
+    elapsedNowImplementation: () => elapsed,
+    sleepImplementation: async (milliseconds) => { elapsed += BigInt(milliseconds) * 1_000_000n; },
+    fetchImplementation: async (_url, { body }) => {
+      const request = JSON.parse(body);
+      return Response.json(Array.isArray(request) ? request.map(respond).reverse() : respond(request));
+    },
+  });
+  const fallback = makeRpc(45);
+  fallback.verifyChain = async () => assert.fail("Inverted headers must not switch endpoints.");
+  store.writeMarketDataAsset = async () => assert.fail("Inverted headers must not write any asset.");
+  await assert.rejects(runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [rpc, fallback], store }), {
+    reason: "response_result_invalid",
+    rpcMethod: "eth_getBlockByNumber",
+  });
+  assert.deepEqual((await makeReader().selectedRoot()).identity, previous);
+  assert.equal((await store.readMarketDataPublication()).status, "absent");
+});
+
+test("the writer rejects a trade count beyond the observed same-block log span before writing", async (t) => {
+  const { admittedConfiguration, configuration, store, makeReader, makeRpc, swap } = await operationFixture(t);
+  const [base] = configuration.bases;
+  const rpc = makeRpc(45, { logs: [swap(base, { logIndex: 10 }), swap(base, { logIndex: 11 })] });
+  store.writeMarketDataAsset = async () => assert.fail("An impossible trade count must not write any asset.");
+  await assert.rejects(runMarketDataCollectOperation({
+    admittedConfiguration,
+    rpcClients: [rpc],
+    store,
+    async executeSharedPhase(input) {
+      const collected = structuredClone(await executeSharedCollectionPhase(input));
+      const [candle] = collected.result.bases.flatMap((result) => result.candles);
+      assert.equal(candle.tradeCount, 2);
+      candle.tradeCount = 3;
+      return collected;
+    },
+  }), /trade count does not match its source span/);
+  assert.equal(await makeReader().selectedRoot(), null);
+});
+
+test("the writer rejects a one-trade price that disagrees with its execution volume", async (t) => {
+  for (const fields of [["high"], ["open", "high", "low", "close"]]) {
+    await t.test(fields.join(", "), async (t) => {
+      const { admittedConfiguration, configuration, store, makeReader, makeRpc, swap } = await operationFixture(t);
+      await runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [makeRpc(30)], store });
+      const previous = (await makeReader().selectedRoot()).identity;
+      const base = configuration.bases.find(({ baseCurrencyAddress }) => baseCurrencyAddress === nativeEthAddress);
+      const writes = [];
+      const write = store.writeMarketDataAsset.bind(store);
+      store.writeMarketDataAsset = (identity, bytes) => {
+        writes.push(identity);
+        return write(identity, bytes);
+      };
+      const outcome = await runMarketDataCollectOperation({
+        admittedConfiguration,
+        rpcClients: [makeRpc(45, { logs: [swap(base)] })],
+        store,
+        async executeSharedPhase(input) {
+          const collected = structuredClone(await executeSharedCollectionPhase(input));
+          const [candle] = collected.result.bases.flatMap((result) => result.candles);
+          if (candle === undefined) return collected;
+          assert.equal(candle.tradeCount, 1);
+          assert.equal(candle.baseVolumeRaw, "1000000000000000000");
+          assert.equal(candle.quoteVolumeRaw, "1000000");
+          for (const field of fields) {
+            assert.deepEqual(candle[field], { numerator: "1", denominator: "1" });
+            candle[field] = { numerator: "2", denominator: "1" };
+          }
+          return collected;
+        },
+      }).then(() => null, (error) => error);
+      assert.equal(writes.length, 0);
+      assert.match(outcome?.message ?? "", /single-trade candle price/i);
+      assert.deepEqual((await makeReader().selectedRoot()).identity, previous);
+      assert.equal((await store.readMarketDataPublication()).status, "absent");
+    });
+  }
+});
+
+test("the writer admits multi-trade candles only when amounts and OHLC can describe the same trades", async (t) => {
+  const ether = 10n ** 18n;
+  const usdg = 1_000_000n;
+  const rawBaseUnit = ether / usdg;
+  const signedMinimumMagnitude = 1n << 127n;
+  const baseBoundaryTrades = [[1n, 1n], [signedMinimumMagnitude, 1n], [2n, 1n], [1n, 1n]];
+  const ethTrades = (...prices) => prices.map((price) => [ether, BigInt(price) * usdg]);
+  const cases = [
+    { name: "mean above high", trades: ethTrades(1, 1), changes: { quoteVolumeRaw: "5000000" } },
+    { name: "mean at low", trades: ethTrades(1, 3), changes: { quoteVolumeRaw: "2000000" } },
+    { name: "unsupported high", trades: ethTrades(1, 3), changes: { high: { numerator: "4", denominator: "1" } } },
+    { name: "two missing extremes require four trades", trades: ethTrades(2, 1, 2), changes: { high: { numerator: "3", denominator: "1" } } },
+    { name: "fractional raw trade quantities", trades: ethTrades(1, 3), changes: { quoteVolumeRaw: "4000001" } },
+    { name: "too few raw units", trades: [[1n, 1n], [1n, 1n]], changes: { baseVolumeRaw: "1", quoteVolumeRaw: "1" } },
+    { name: "flat price without enough multiples", trades: [[2n, 3n], [2n, 3n]], changes: { baseVolumeRaw: "2", quoteVolumeRaw: "3" } },
+    { name: "two equal prices", trades: ethTrades(1, 1) },
+    { name: "two prices with different whole raw quantities", trades: [[1_000_001n * 10n ** 12n, 3_000_003n], [999_999n * 10n ** 12n, 999_999n]] },
+    { name: "four trades support both extremes", trades: ethTrades(2, 1, 3, 2) },
+    { name: "flat three trades need three minimal pairs", trades: [[2n, 3n], [2n, 3n], [2n, 3n]], changes: {
+      baseVolumeRaw: "4", quoteVolumeRaw: "6",
+    } },
+    { name: "three priced trades need more raw base than their mean suggests", trades: [[3n, 2n], [2n, 1n], [3n, 2n]], changes: {
+      baseVolumeRaw: "5", quoteVolumeRaw: "3",
+    } },
+    { name: "three fixed prices have no integer allocation", trades: [[2n * rawBaseUnit, 2n], [rawBaseUnit, 7n], [rawBaseUnit, 3n]], changes: {
+      quoteVolumeRaw: "13",
+    } },
+    { name: "three fixed prices have only allocations with some negative extra amounts", trades: [[2n * rawBaseUnit, 2n], [rawBaseUnit, 7n], [rawBaseUnit, 3n]], changes: {
+      quoteVolumeRaw: "16",
+    } },
+    { name: "three fixed prices at an interval endpoint", trades: [[2n * rawBaseUnit, 2n], [rawBaseUnit, 7n], [rawBaseUnit, 3n]] },
+    { name: "unpriced fourth trade can supply a distinct price", trades: [[rawBaseUnit, 1n], [rawBaseUnit, 7n], [rawBaseUnit, 2n], [rawBaseUnit, 3n]] },
+    { name: "four fixed prices cannot allocate the fifth raw pair", trades: [[2n * rawBaseUnit, 6n], [rawBaseUnit, 1n], [rawBaseUnit, 9n], [rawBaseUnit, 7n]], changes: {
+      quoteVolumeRaw: "25",
+    } },
+    { name: "four fixed prices can allocate the fifth raw pair", trades: [[2n * rawBaseUnit, 6n], [rawBaseUnit, 1n], [rawBaseUnit, 9n], [rawBaseUnit, 7n]] },
+    { name: "a known low requiring an out-of-range Swap with an unpriced trade", trades: baseBoundaryTrades, changes: {
+      low: { numerator: "1000000000000", denominator: (signedMinimumMagnitude + 1n).toString() },
+    } },
+    { name: "joint Swap magnitude bound admits four valid opposite-sign amounts", trades: [
+      [signedMinimumMagnitude, signedMinimumMagnitude - 1n], [signedMinimumMagnitude - 1n, signedMinimumMagnitude, true],
+      [signedMinimumMagnitude, signedMinimumMagnitude - 1n], [signedMinimumMagnitude - 1n, signedMinimumMagnitude, true],
+    ] },
+    { name: "unpriced trades cannot exceed the joint Swap magnitude bound", trades: [
+      [signedMinimumMagnitude, signedMinimumMagnitude - 1n], [signedMinimumMagnitude - 1n, signedMinimumMagnitude, true],
+      [signedMinimumMagnitude, signedMinimumMagnitude - 1n], [signedMinimumMagnitude - 1n, signedMinimumMagnitude, true],
+    ], changes: { baseVolumeRaw: (4n * signedMinimumMagnitude - 1n).toString(), quoteVolumeRaw: (4n * signedMinimumMagnitude - 1n).toString() } },
+    { name: "remaining trades can all execute at the high", trades: [[2n, 1n], [3n, 2n], [3n, 2n], [3n, 2n]] },
+    { name: "the remaining high cannot account for two trades with one pair", trades: [[2n, 1n], [3n, 2n], [3n, 2n], [3n, 2n]],
+      changes: { baseVolumeRaw: "8", quoteVolumeRaw: "5" } },
+    { name: "remaining trades can all execute at the low", trades: [[4n, 3n], [3n, 2n], [3n, 2n], [3n, 2n]] },
+    { name: "the remaining low cannot account for two trades with one pair", trades: [[4n, 3n], [3n, 2n], [3n, 2n], [3n, 2n]],
+      changes: { baseVolumeRaw: "10", quoteVolumeRaw: "7" } },
+    { name: "an interior pair fits when both extreme-price pairs cost more", trades: [[100n, 99n], [1n, 1n], [1n, 1n], [100n, 101n]] },
+    { name: "an interior average allows enough raw volume for two prices", trades: [[5n, 4n], [7n, 6n], [6n, 5n], [6n, 5n], [6n, 5n]] },
+    { name: "an interior average cannot divide a single admissible pair into two trades", trades: [[5n, 4n], [7n, 6n], [6n, 5n], [6n, 5n], [6n, 5n]],
+      changes: { baseVolumeRaw: "24", quoteVolumeRaw: "20" } },
+    { name: "a narrow price range cannot allocate two single quote units", trades: [
+      [1_500_000_002n, 3n], [1_000_000_001n, 2n], [1_000_000_001n, 2n], [1_500_000_001n, 3n],
+    ], changes: { baseVolumeRaw: "4000000004", quoteVolumeRaw: "8" } },
+    { name: "negative base raw amount at the signed boundary with an unpriced trade", trades: baseBoundaryTrades },
+    { name: "negative quote raw amount at the signed boundary with an unpriced trade", trades: [
+      [1n, 1n], [1n, signedMinimumMagnitude, true], [1n, 2n], [1n, 1n],
+    ] },
+    { name: "two equal-price trades at the shared signed amount bound", trades: [
+      [signedMinimumMagnitude - 1n, signedMinimumMagnitude - 1n],
+      [signedMinimumMagnitude - 1n, signedMinimumMagnitude - 1n],
+    ] },
+    { name: "equal prices cannot require both raw amounts to exceed the positive bound", trades: [
+      [signedMinimumMagnitude - 1n, signedMinimumMagnitude - 1n],
+      [signedMinimumMagnitude - 1n, signedMinimumMagnitude - 1n],
+    ], changes: {
+      baseVolumeRaw: (2n * signedMinimumMagnitude).toString(),
+      quoteVolumeRaw: (2n * signedMinimumMagnitude).toString(),
+    } },
+  ];
+  for (const { name, trades, changes } of cases) {
+    await t.test(name, async (t) => {
+      const { admittedConfiguration, configuration, store, makeReader, makeRpc, swap } = await operationFixture(t);
+      await runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [makeRpc(30)], store });
+      const previous = (await makeReader().selectedRoot()).identity;
+      const base = configuration.bases.find(({ baseCurrencyAddress }) => baseCurrencyAddress === nativeEthAddress);
+      const logs = trades.map(([baseAmountRaw, quoteAmountRaw, reverse], logIndex) => {
+        const options = { baseAmountRaw, quoteAmountRaw, logIndex };
+        if (reverse) {
+          options.amount0 = base.baseIsCurrency0 ? baseAmountRaw : -quoteAmountRaw;
+          options.amount1 = base.baseIsCurrency0 ? -quoteAmountRaw : baseAmountRaw;
+        }
+        return swap(base, options);
+      });
+      const writes = [];
+      const write = store.writeMarketDataAsset.bind(store);
+      store.writeMarketDataAsset = (identity, bytes) => {
+        writes.push(identity);
+        return write(identity, bytes);
+      };
+      const result = await runMarketDataCollectOperation({
+        admittedConfiguration,
+        rpcClients: [makeRpc(45, { logs })],
+        store,
+        async executeSharedPhase(input) {
+          const collected = structuredClone(await executeSharedCollectionPhase(input));
+          const [candle] = collected.result.bases.flatMap((result) => result.candles);
+          if (candle !== undefined) {
+            assert.equal(candle.tradeCount, trades.length);
+            Object.assign(candle, changes);
+          }
+          return collected;
+        },
+      }).catch((error) => error);
+      if (changes === undefined) {
+        assert.equal(result.phases?.[0].status, "published");
+        const selected = result.phases.findLast(({ status }) => status === "published").root;
+        const reader = makeReader();
+        for (const resolution of ["1m", "15m"]) {
+          const read = await reader.readResolution({ baseCurrencyAddress: nativeEthAddress, month: "2026-08", resolution });
+          assert.deepEqual(read.root, selected);
+          const [candle] = read.files.flatMap(({ value }) => value.candles);
+          assert.equal(BigInt(candle.tradeCount), BigInt(trades.length));
+          assert.equal(candle.quoteVolumeRaw, trades.reduce((sum, [, amount]) => sum + amount, 0n).toString());
+        }
+      } else {
+        assert.deepEqual(writes, []);
+        assert.match(result.message, /(?:candle (?:trade count|volume|execution volume|price)|single-trade candle)/i);
+        assert.deepEqual((await makeReader().selectedRoot()).identity, previous);
+        assert.equal((await store.readMarketDataPublication()).status, "absent");
+      }
+    });
+  }
+});
+
+test("a GitHub wait beyond the budget leaves the previous root and pending record intact", async (t) => {
+  for (const status of [429, 503]) {
+    await t.test(String(status), async (t) => {
+      const { admittedConfiguration, store, makeReader, makeRpc } = await operationFixture(t);
+      await runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [makeRpc(30)], store });
+      const previous = (await makeReader().selectedRoot()).identity;
+      const requests = [];
+      const github = new GitHubReleaseStore({
+        repository: "owner/index",
+        token: "test-token",
+        userAgent: "robinhood-token-index",
+        maximumArtifactBytes: maximumBytes,
+        fetchImplementation: async (_url, { method }) => {
+          requests.push(method);
+          return method === "POST"
+            ? new Response(null, { status, headers: { "retry-after": "120" } })
+            : new Response(null, { status: 404 });
+        },
+        waitImplementation: async () => assert.fail("A 120 second wait exceeds the existing budget."),
+      });
+      const writeLocal = store.writeMarketDataAsset.bind(store);
+      let recordBytes;
+      store.writeMarketDataAsset = (identity, bytes) => {
+        if (identity.assetName !== "publication.json.gz") return github.writeMarketDataAsset(identity, bytes);
+        recordBytes = Buffer.from(bytes);
+        return writeLocal(identity, bytes);
+      };
+      const outcome = await runMarketDataCollectOperation({
+        admittedConfiguration, rpcClients: [makeRpc(45)], store,
+      }).then(() => null, (error) => error);
+      assert.deepEqual(requests, ["GET", "POST"]);
+      assert.equal(outcome?.reason, status === 429 ? "rate_limited" : "transient_http");
+      assert.deepEqual((await makeReader().selectedRoot()).identity, previous);
+      const pending = await store.readMarketDataPublication();
+      assert.equal(pending.status, "uploaded");
+      assert.deepEqual(pending.bytes, recordBytes);
+      const { value: record } = decodeArtifact(pending.bytes, maximumBytes);
+      store.writeMarketDataAsset = writeLocal;
+      const recovered = await runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [makeRpc(55)], store });
+      assert.equal(recovered.recovery.status, "replay_required");
+      assert.deepEqual(recovered.phases[0].finalizedBlock, record.finalizedBlock);
+      assert.deepEqual(recovered.phases[0].root, record.nextRoot);
+    });
+  }
+});
+
+test("a 503 during post-selection deletion preserves the selected root and exact pending publication", async (t) => {
+  const { admittedConfiguration, store, makeReader, makeRpc } = await operationFixture(t);
+  await runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [makeRpc(30)], store });
+  const previous = (await makeReader().selectedRoot()).identity;
+  const removeLocal = store.removeMarketDataAsset.bind(store);
+  let captured;
+  let github;
+  let now = 0;
+  const deletes = [];
+  const afterFailure = [];
+  store.removeMarketDataAsset = async (identity, options) => {
+    if (captured === undefined) {
+      const selected = (await makeReader().selectedRoot()).identity;
+      const pending = await store.readMarketDataPublication();
+      const { value: record } = decodeArtifact(pending.bytes, maximumBytes);
+      assert.deepEqual(selected, record.nextRoot);
+      assert.notDeepEqual(selected, previous);
+      assert.ok(record.supersededAssets.some((asset) => asset.assetName === identity.assetName));
+      captured = { selected, recordBytes: Buffer.from(pending.bytes), identity };
+      github = new GitHubReleaseStore({
+        repository: "owner/index",
+        token: "test-token",
+        userAgent: "robinhood-token-index",
+        maximumArtifactBytes: maximumBytes,
+        utcNowImplementation: () => now,
+        elapsedNowImplementation: () => BigInt(now) * 1_000_000n,
+        waitImplementation: async (milliseconds) => { now += milliseconds; },
+        fetchImplementation: async (target, { method }) => {
+          if (deletes.length > 0) afterFailure.push({ method, now });
+          if (method === "DELETE") {
+            deletes.push(now);
+            return deletes.length === 1
+              ? new Response(null, { status: 503, headers: { "retry-after": "120" } })
+              : new Response(null, { status: 204 });
+          }
+          const value = new URL(target).pathname.endsWith("/assets")
+            ? [{ id: 2, name: identity.assetName, size: identity.bytes, state: "uploaded", digest: `sha256:${identity.sha256}` }]
+            : { id: 1, draft: false, immutable: false, tag_name: identity.releaseTag };
+          return Response.json(value);
+        },
+      });
+    }
+    if (identity.assetName === captured.identity.assetName && identity.releaseTag === captured.identity.releaseTag) {
+      await github.removeMarketDataAsset(identity, options);
+    }
+    return removeLocal(identity, options);
+  };
+  const outcome = await runMarketDataCollectOperation({
+    admittedConfiguration, rpcClients: [makeRpc(45)], store,
+  }).then(() => null, (error) => error);
+  assert.deepEqual(afterFailure, []);
+  assert.deepEqual(deletes, [0]);
+  assert.equal(now, 0);
+  assert.equal(outcome?.reason, "transient_http");
+  assert.deepEqual((await makeReader().selectedRoot()).identity, captured.selected);
+  assert.deepEqual((await store.readMarketDataPublication()).bytes, captured.recordBytes);
+  assert.equal((await store.readMarketDataAsset(captured.identity)).length, captured.identity.bytes);
+  now = 120_000;
+  store.writeMarketDataAsset = () => assert.fail("Selected publication recovery must only clean up.");
+  assert.deepEqual(await recoverMarketDataPublication({ admittedConfiguration, store, maximumBytes }), { status: "next_selected" });
+  assert.deepEqual(deletes, [0, 120_000]);
+  assert.deepEqual((await makeReader().selectedRoot()).identity, captured.selected);
+  assert.equal((await store.readMarketDataPublication()).status, "absent");
+});
+
+test("terminal verification failures after a successful upload stop publication and preserve replay", async (t) => {
+  for (const reason of ["transient_http", "access_denied", "immutable_conflict"]) {
+    await t.test(reason, async (t) => {
+      const { admittedConfiguration, store, makeReader, makeRpc } = await operationFixture(t);
+      await runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [makeRpc(30)], store });
+      const previous = (await makeReader().selectedRoot()).identity;
+      const writeLocal = store.writeMarketDataAsset.bind(store);
+      const github = new FakeGitHub();
+      const requests = [];
+      let now = 0;
+      let failVerification = true;
+      let candidate;
+      let candidateAssetPath;
+      let recordBytes;
+      const createStore = () => new GitHubReleaseStore({
+        repository: "owner/index",
+        token: "test-token",
+        userAgent: "robinhood-token-index",
+        maximumArtifactBytes: maximumBytes,
+        waitImplementation: async (ms) => { now += ms; },
+        utcNowImplementation: () => now,
+        elapsedNowImplementation: () => BigInt(now) * 1_000_000n,
+        fetchImplementation: async (target, init) => {
+          const url = new URL(target);
+          requests.push({ method: init.method, host: url.hostname, path: url.pathname, name: url.searchParams.get("name") });
+          if (url.hostname === "objects.example") return new Response(candidate.bytes);
+          if (failVerification && candidateAssetPath === url.pathname) {
+            if (reason === "access_denied") return new Response(null, { status: 403 });
+            if (reason === "immutable_conflict") return new Response(Buffer.alloc(candidate.bytes.length));
+            return new Response(null, {
+              status: 302, headers: { location: "https://objects.example/artifact", "retry-after": "120" },
+            });
+          }
+          const response = await github.fetch(target, init);
+          if (candidateAssetPath === undefined && url.hostname === "uploads.github.com" && response.status === 201) {
+            const { id } = await response.clone().json();
+            candidateAssetPath = `/repos/owner/index/releases/assets/${id}`;
+            await writeLocal(candidate.identity, candidate.bytes);
+          }
+          return response;
+        },
+      });
+      let remote = createStore();
+      store.writeMarketDataAsset = async (identity, bytes) => {
+        if (identity.assetName === "publication.json.gz") {
+          recordBytes = Buffer.from(bytes);
+        } else if (identity.assetName.startsWith("data-")) {
+          candidate ??= { identity, bytes: Buffer.from(bytes) };
+          await remote.writeMarketDataAsset(identity, bytes);
+        }
+        return writeLocal(identity, bytes);
+      };
+      const result = await runMarketDataCollectOperation({
+        admittedConfiguration, rpcClients: [makeRpc(45)], store,
+      }).catch((error) => error);
+      const sent = requests.findIndex(({ name }) => name === candidate.identity.assetName);
+      assert.ok(sent >= 0);
+      assert.deepEqual(requests.slice(sent + 1), [
+        { method: "GET", host: "api.github.com", path: candidateAssetPath, name: null },
+      ]);
+      assert.equal(result.reason, reason);
+      assert.equal(now, 0);
+      assert.deepEqual((await makeReader().selectedRoot()).identity, previous);
+      assert.deepEqual((await store.readMarketDataPublication()).bytes, recordBytes);
+      assert.deepEqual(await store.readMarketDataAsset(candidate.identity), candidate.bytes);
+      const { value: record } = decodeArtifact(recordBytes, maximumBytes);
+      assert.equal((await store.listMarketDataAssets(record.nextRoot.releaseTag)).some(({ assetName }) => assetName === record.nextRoot.assetName), false);
+
+      failVerification = false;
+      now = 120_000;
+      remote = createStore();
+      const replay = await runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [makeRpc(55)], store });
+      assert.equal(replay.recovery.status, "replay_required");
+      assert.deepEqual(replay.phases[0].root, record.nextRoot);
+      assert.equal(requests.filter(({ name }) => name === candidate.identity.assetName).length, 1);
+      assert.equal((await store.readMarketDataPublication()).status, "absent");
+    });
+  }
 });
 
 async function repairFixture(t) {
@@ -122,6 +565,92 @@ async function repairFixture(t) {
   await runMarketDataCollectOperation({ ...input, rpcClients: [makeRpc(45, { logs: [original] })] });
   return { ...fixture, input, original, changed, previous: await makeReader().selection() };
 }
+
+test("collection and repair skip a throttled RPC throughout one operation", async (t) => {
+  const scenarios = [
+    { name: "first request", blockedMethod: "eth_chainId" },
+    { name: "clock correction during fallback", blockedMethod: "eth_chainId", correctClock: true },
+    { name: "block boundary", blockedMethod: "eth_getBlockByNumber" },
+    { name: "log request", blockedMethod: "eth_getLogs" },
+    { name: "no alternative", blockedMethod: "eth_chainId", noFallback: true },
+    { name: "fixed repair range", blockedMethod: "eth_getBlockByNumber", repair: true },
+  ];
+  for (const scenario of scenarios) {
+    await t.test(scenario.name, async (t) => {
+      const fixture = scenario.repair ? await repairFixture(t) : await operationFixture(t);
+      const { admittedConfiguration, configuration, makeReader, makeRpc, store } = fixture;
+      if (!scenario.repair) await runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [makeRpc(30)], store });
+      const previous = (await makeReader().selectedRoot()).identity;
+      const logs = scenario.repair ? [fixture.changed] : [fixture.swap(configuration.bases[0])];
+      const fallback = makeRpc(45, { logs });
+      const requestsAfterLimit = [];
+      const quantity = (value) => `0x${BigInt(value).toString(16)}`;
+      const upstream = makeRpc(45, { logs });
+      let now = 100_000;
+      let rateLimitedAt;
+      let utcCorrection = 0;
+      if (scenario.correctClock) {
+        const verifyChain = fallback.verifyChain.bind(fallback);
+        fallback.verifyChain = async (chainId) => {
+          await verifyChain(chainId);
+          if (utcCorrection === 0) {
+            now += 119_500;
+            utcCorrection = 1_000;
+          }
+        };
+      }
+      const primary = new RpcClient({
+        ...marketDataRpcLimits,
+        url: "https://primary.example",
+        utcNowImplementation: () => now + utcCorrection,
+        elapsedNowImplementation: () => BigInt(now) * 1_000_000n,
+        sleepImplementation: async (milliseconds) => { now += milliseconds; },
+        fetchImplementation: async (_url, { body }) => {
+          const request = JSON.parse(body);
+          const first = Array.isArray(request) ? request[0] : request;
+          if (rateLimitedAt !== undefined) requestsAfterLimit.push([first.method, now - rateLimitedAt]);
+          if (rateLimitedAt !== undefined || (
+            first.method === scenario.blockedMethod && first.params[0] !== "finalized"
+          )) {
+            rateLimitedAt ??= now;
+            return new Response(null, { status: 429, headers: { "retry-after": "120" } });
+          }
+          async function answer({ id, method, params }) {
+            if (method === "eth_chainId") return { jsonrpc: "2.0", id, result: quantity(configuration.numericChainId) };
+            if (method === "eth_getBlockByNumber") {
+              const { number, hash, timestampSeconds } = await upstream.getBlock(params[0] === "finalized" ? params[0] : BigInt(params[0]));
+              return { jsonrpc: "2.0", id, result: { number: quantity(number), hash, timestamp: quantity(Math.max(0, timestampSeconds)) } };
+            }
+            assert.fail(`Unexpected RPC method ${method}`);
+          }
+          return Response.json(Array.isArray(request) ? await Promise.all(request.map(answer)) : await answer(request));
+        },
+      });
+
+      const rpcClients = scenario.noFallback ? [primary] : [primary, fallback];
+      if (scenario.noFallback) {
+        await assert.rejects(runMarketDataCollectOperation({ admittedConfiguration, rpcClients, store }), /All shared-collection RPC endpoints were unavailable/);
+        assert.deepEqual((await makeReader().selectedRoot()).identity, previous);
+      } else {
+        const result = scenario.repair
+          ? await runMarketDataRepairOperation({ ...fixture.input, rpcClients })
+          : await runMarketDataCollectOperation({ admittedConfiguration, rpcClients, store });
+        assert.ok(result.phases.some(({ status }) => status === "published"));
+        assert.ok(result.phases.every(({ status, selectedEndpointIndex }) => status !== "published" || selectedEndpointIndex === 1));
+        assert.notDeepEqual((await makeReader().selectedRoot()).identity, previous);
+        if (scenario.repair) {
+          const { repair } = fixture.input;
+          assert.deepEqual(fallback.logRequests, [{
+            fromBlock: BigInt(repair.fromBlock), toBlock: BigInt(repair.untilBlock) - 1n, poolIds: [repair.poolId],
+          }]);
+        }
+      }
+      assert.equal(typeof rateLimitedAt, "number");
+      assert.deepEqual(requestsAfterLimit, []);
+      assert.equal((await store.readMarketDataPublication()).status, "absent");
+    });
+  }
+});
 
 async function interruptRepair(t, { afterSelection = false } = {}) {
   const fixture = await repairFixture(t);

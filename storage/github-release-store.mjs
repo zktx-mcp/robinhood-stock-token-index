@@ -1,3 +1,4 @@
+import { hrtime } from "node:process";
 import { setTimeout as wait } from "node:timers/promises";
 import { isSha256Hex, sha256Hex } from "../collector/canonical.mjs";
 import {
@@ -6,15 +7,18 @@ import {
   validateMarketDataReleaseTag,
   validatePhysicalAssetIdentity,
 } from "../collector/market-data-assets.mjs";
+import { nanosecondsPerMillisecond, parseRetryAfter, remainingRetryNanoseconds, roundUpToMilliseconds } from "../collector/http-retry-after.mjs";
 import { StoredDataIntegrityError } from "./storage-error.mjs";
 
 const repositoryPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const githubApiVersion = "2026-03-10";
 const maximumRequestAttempts = 3;
+const requestTimeoutMilliseconds = 30_000;
 const maximumRetryDelayMilliseconds = 60_000;
 const transientRetryDelayMilliseconds = 1_000;
 const rateLimitRetryDelayMilliseconds = 60_000;
 const contentRequestMethods = new Set(["DELETE", "PATCH", "POST", "PUT"]);
+const redirectStatuses = new Set([301, 302, 303, 307, 308]);
 const incompleteGitHubAssetStates = new Set(["open", "starter"]);
 const fatalUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
 const githubFailureReasons = new Set([
@@ -46,14 +50,11 @@ const githubOperations = new Set([
 ]);
 
 export class GitHubStorageError extends Error {
-  constructor(operation, reason, { invalidResponseDetail, retryable = false, retryDelayMilliseconds } = {}) {
+  constructor(operation, reason, { invalidResponseDetail, retryable = false, retryDeadline } = {}) {
     if (!githubOperations.has(operation) || !githubFailureReasons.has(reason)) {
       throw new Error("GitHub storage failure classification is invalid.");
     }
     if (typeof retryable !== "boolean") throw new Error("GitHub storage retry classification is invalid.");
-    if (retryDelayMilliseconds !== undefined && (!Number.isSafeInteger(retryDelayMilliseconds) || retryDelayMilliseconds < 0)) {
-      throw new Error("GitHub storage retry delay is invalid.");
-    }
     if (
       invalidResponseDetail !== undefined
       && (reason !== "invalid_response" || !githubInvalidResponseDetails.has(invalidResponseDetail))
@@ -64,29 +65,29 @@ export class GitHubStorageError extends Error {
     this.reason = reason;
     this.invalidResponseDetail = invalidResponseDetail;
     this.retryable = retryable;
-    this.retryDelayMilliseconds = retryDelayMilliseconds;
+    this.retryDeadline = retryDeadline;
   }
 }
 
-function admittedRetryDelay(milliseconds) {
-  if (!Number.isFinite(milliseconds) || milliseconds > maximumRetryDelayMilliseconds) {
-    return maximumRetryDelayMilliseconds + 1;
+class GitHubPostReconciliationRequired extends GitHubStorageError {
+  constructor(failure) {
+    super(failure.operation, failure.reason, {
+      retryable: failure.retryable,
+      retryDeadline: failure.retryDeadline,
+    });
   }
-  return Math.max(0, Math.floor(milliseconds));
 }
 
-function retryAfterMilliseconds(response) {
-  const retryAfter = response.headers?.get?.("retry-after");
-  if (retryAfter !== null && retryAfter !== undefined) {
-    if (/^[0-9]+$/.test(retryAfter)) return admittedRetryDelay(Number(retryAfter) * 1_000);
-    const instant = Date.parse(retryAfter);
-    if (!Number.isNaN(instant)) return admittedRetryDelay(instant - Date.now());
+function rateLimitDeadline(response, receivedAt, retryAfter) {
+  const reset = response.headers?.get?.("x-ratelimit-reset") ?? "";
+  if (response.headers?.get?.("x-ratelimit-remaining") === "0" && /^[0-9]+$/u.test(reset)) {
+    const utcUntil = BigInt(reset) * 1_000n;
+    if (retryAfter?.utcUntil > utcUntil) return retryAfter;
+    return { ...retryAfter, utcUntil };
   }
-  const reset = response.headers?.get?.("x-ratelimit-reset");
-  if (reset !== null && reset !== undefined && /^[0-9]+$/.test(reset)) {
-    return admittedRetryDelay(Number(reset) * 1_000 - Date.now());
-  }
-  return rateLimitRetryDelayMilliseconds;
+  return retryAfter ?? {
+    elapsedUntil: receivedAt + BigInt(rateLimitRetryDelayMilliseconds) * nanosecondsPerMillisecond,
+  };
 }
 
 async function responseIndicatesSecondaryRateLimit(response) {
@@ -99,22 +100,6 @@ async function responseIndicatesSecondaryRateLimit(response) {
   } catch {
     return false;
   }
-}
-
-async function classifyHttpFailure(response, operation) {
-  if (response.status === 429 || await responseIndicatesSecondaryRateLimit(response)) {
-    return new GitHubStorageError(operation, "rate_limited", {
-      retryable: true,
-      retryDelayMilliseconds: retryAfterMilliseconds(response),
-    });
-  }
-  if (response.status === 401 || response.status === 403) return new GitHubStorageError(operation, "access_denied");
-  if (response.status === 404) return new GitHubStorageError(operation, "not_found");
-  if (response.status === 408 || response.status >= 500 && response.status <= 599) {
-    return new GitHubStorageError(operation, "transient_http", { retryable: true });
-  }
-  if (response.status === 413) return new GitHubStorageError(operation, "storage_limit");
-  return new GitHubStorageError(operation, "request_rejected");
 }
 
 async function readBounded(response, maximumBytes) {
@@ -211,10 +196,12 @@ export class GitHubReleaseStore {
   #assets = new Map();
   #verifiedAssets = new Map();
   #wait;
-  #now;
-  #minimumMutationIntervalMilliseconds;
+  #elapsedNow;
+  #utcNow;
+  #minimumMutationInterval;
   #userAgent;
-  #nextMutationAt = 0;
+  #nextMutationAt = 0n;
+  #apiRetry = null;
 
   constructor({
     repository,
@@ -222,7 +209,8 @@ export class GitHubReleaseStore {
     maximumArtifactBytes,
     minimumMutationIntervalMilliseconds = 0,
     fetchImplementation = fetch,
-    nowImplementation = Date.now,
+    elapsedNowImplementation = hrtime.bigint,
+    utcNowImplementation = Date.now,
     signal,
     userAgent,
     waitImplementation = (milliseconds, waitSignal) => wait(milliseconds, undefined, { signal: waitSignal }),
@@ -235,14 +223,17 @@ export class GitHubReleaseStore {
       throw new Error("GitHub mutation interval is invalid.");
     }
     if (typeof waitImplementation !== "function") throw new Error("GitHub retry wait implementation is invalid.");
-    if (typeof nowImplementation !== "function") throw new Error("GitHub clock implementation is invalid.");
+    if (typeof elapsedNowImplementation !== "function" || typeof utcNowImplementation !== "function") {
+      throw new Error("GitHub clock implementation is invalid.");
+    }
     this.repository = repository;
     this.#token = token;
     this.#maximumArtifactBytes = maximumArtifactBytes;
-    this.#minimumMutationIntervalMilliseconds = minimumMutationIntervalMilliseconds;
+    this.#minimumMutationInterval = BigInt(minimumMutationIntervalMilliseconds) * nanosecondsPerMillisecond;
     this.#userAgent = userAgent;
     this.#wait = waitImplementation;
-    this.#now = nowImplementation;
+    this.#elapsedNow = elapsedNowImplementation;
+    this.#utcNow = utcNowImplementation;
     this.fetch = fetchImplementation;
     this.signal = signal;
   }
@@ -251,19 +242,16 @@ export class GitHubReleaseStore {
     if (this.#token === undefined) throw new Error("GitHub token is required for storage mutation.");
   }
 
-  async #paceMutation(operation, method) {
-    if (!contentRequestMethods.has(method) || this.#minimumMutationIntervalMilliseconds === 0) return;
-    const now = this.#now();
-    if (!Number.isSafeInteger(now) || now < 0) throw new Error("GitHub clock returned an invalid instant.");
-    const scheduled = Math.max(now, this.#nextMutationAt);
-    const delay = scheduled - now;
-    this.#nextMutationAt = scheduled + this.#minimumMutationIntervalMilliseconds;
-    if (delay === 0) return;
-    try {
-      await this.#wait(delay, this.signal);
-    } catch {
-      this.signal?.throwIfAborted();
-      throw new GitHubStorageError(operation, "transport", { retryable: true });
+  async #paceMutation(operation) {
+    let remaining;
+    while ((remaining = this.#nextMutationAt - this.#elapsedNow()) > 0n) {
+      try {
+        await this.#wait(roundUpToMilliseconds(remaining), this.signal);
+        this.signal?.throwIfAborted();
+      } catch {
+        this.signal?.throwIfAborted();
+        throw new GitHubStorageError(operation, "transport", { retryable: true });
+      }
     }
   }
 
@@ -272,54 +260,158 @@ export class GitHubReleaseStore {
     body,
     headers,
     redirect,
+    retryBudget,
+    assetWait,
+    responseTimeout,
   } = {}) {
     this.signal?.throwIfAborted();
-    await this.#paceMutation(operation, method);
+    const apiWait = retryBudget === undefined || this.#apiRetry === null ? null
+      : new GitHubStorageError(operation, this.#apiRetry.reason, { retryDeadline: this.#apiRetry.deadline });
+    if (apiWait !== null) await this.#waitForRetry(operation, apiWait, 1, retryBudget);
+    const paceMutation = contentRequestMethods.has(method) && this.#minimumMutationInterval > 0n;
+    if (paceMutation) {
+      await this.#paceMutation(operation);
+      if (apiWait !== null) await this.#waitForRetry(operation, apiWait, 1, retryBudget);
+    }
+    if (assetWait !== undefined) await this.#waitForRetry(operation, assetWait.error, 1, assetWait.budget);
+    this.signal?.throwIfAborted();
+    const availableMilliseconds = responseTimeout === undefined
+      ? requestTimeoutMilliseconds
+      : Number(responseTimeout.remainingNanoseconds / nanosecondsPerMillisecond);
+    if (availableMilliseconds <= 0) throw new GitHubStorageError(operation, "transport", { retryable: true });
+    const timeout = AbortSignal.timeout(availableMilliseconds);
+    const sentAt = this.#elapsedNow();
+    if (retryBudget !== undefined) this.#apiRetry = null;
+    if (paceMutation) this.#nextMutationAt = sentAt + this.#minimumMutationInterval;
     try {
       return await this.fetch(target, {
         method,
         headers,
         body,
         redirect,
-        signal: this.signal
-          ? AbortSignal.any([this.signal, AbortSignal.timeout(30_000)])
-          : AbortSignal.timeout(30_000),
+        signal: this.signal ? AbortSignal.any([this.signal, timeout]) : timeout,
       });
     } catch {
       this.signal?.throwIfAborted();
-      throw new GitHubStorageError(operation, "transport", { retryable: true });
+      const failure = new GitHubStorageError(operation, "transport", { retryable: true });
+      // Only this catch observes a failure after handing the POST to the transport.
+      throw method === "POST" ? new GitHubPostReconciliationRequired(failure) : failure;
+    } finally {
+      if (responseTimeout !== undefined) responseTimeout.remainingNanoseconds -= this.#elapsedNow() - sentAt;
     }
   }
 
-  async #retry(operation, action) {
-    const budget = { delayMilliseconds: 0 };
+  async #fetchAssetResponse(url, operation, initialHeaders, budget, { ranged = false, retryFailure } = {}) {
+    let target = new URL(url);
+    const headers = { ...initialHeaders };
+    const maximumRedirects = ranged ? 5 : 20;
+    // Full downloads previously shared Fetch's timeout across redirects. Server-directed waits use a separate budget.
+    const responseTimeout = ranged ? undefined
+      : { remainingNanoseconds: BigInt(requestTimeoutMilliseconds) * nanosecondsPerMillisecond };
+    let assetWait = retryFailure === undefined ? undefined : { error: retryFailure, budget };
+    const invalidRedirect = () => ranged
+      ? new GitHubStorageError(operation, "invalid_response", { invalidResponseDetail: "redirect" })
+      : new GitHubStorageError(operation, "transport", { retryable: true });
+    for (let redirects = 0; redirects <= maximumRedirects; redirects += 1) {
+      const response = await this.#fetchResponse(target.href, operation, {
+        headers,
+        redirect: "manual",
+        retryBudget: operation === "download_asset" && redirects === 0 ? budget : undefined,
+        assetWait,
+        responseTimeout,
+      });
+      if (!redirectStatuses.has(response.status)) return response;
+      const location = response.headers?.get?.("location");
+      if (!ranged && (location === null || location === undefined)) return response;
+      const retryDeadline = parseRetryAfter(response.headers?.get?.("retry-after"), this.#elapsedNow());
+      await response.body?.cancel?.().catch(() => {});
+      if (typeof location !== "string" || redirects === maximumRedirects) throw invalidRedirect();
+
+      let redirected;
+      try {
+        redirected = new URL(location, target);
+      } catch {
+        throw invalidRedirect();
+      }
+      if (redirected.protocol !== "https:" && (ranged || redirected.protocol !== "http:")) throw invalidRedirect();
+      if (target.origin !== redirected.origin) delete headers.authorization;
+
+      assetWait = retryDeadline === undefined ? undefined : {
+        error: new GitHubStorageError(operation, "transient_http", { retryDeadline }),
+        budget,
+      };
+      target = redirected;
+    }
+    throw invalidRedirect();
+  }
+
+  #serverRetryFailure(operation, reason, deadline) {
+    if (operation !== "download_public") this.#apiRetry = { deadline, reason };
+    return new GitHubStorageError(operation, reason, { retryable: true, retryDeadline: deadline });
+  }
+
+  async #httpFailure(response, operation) {
+    const receivedAt = this.#elapsedNow();
+    if (response.status === 429 || await responseIndicatesSecondaryRateLimit(response)) {
+      const retryAfter = parseRetryAfter(response.headers?.get?.("retry-after"), receivedAt);
+      return this.#serverRetryFailure(operation, "rate_limited", rateLimitDeadline(response, receivedAt, retryAfter));
+    }
+    if (response.status === 503) {
+      const deadline = parseRetryAfter(response.headers?.get?.("retry-after"), receivedAt);
+      if (deadline !== undefined) return this.#serverRetryFailure(operation, "transient_http", deadline);
+    }
+    if (response.status === 401 || response.status === 403) return new GitHubStorageError(operation, "access_denied");
+    if (response.status === 404) return new GitHubStorageError(operation, "not_found");
+    if (response.status === 408 || response.status >= 500 && response.status <= 599) {
+      return new GitHubStorageError(operation, "transient_http", { retryable: true });
+    }
+    if (response.status === 413) return new GitHubStorageError(operation, "storage_limit");
+    return new GitHubStorageError(operation, "request_rejected");
+  }
+
+  async #retry(operation, action, budget = { waitedNanoseconds: 0n }) {
+    let publicRetry;
     for (let attempt = 1; attempt <= maximumRequestAttempts; attempt += 1) {
       this.signal?.throwIfAborted();
       try {
-        return await action();
+        return await action(publicRetry);
       } catch (error) {
         this.signal?.throwIfAborted();
         if (!(error instanceof GitHubStorageError) || !error.retryable || attempt === maximumRequestAttempts) throw error;
-        await this.#waitForRetry(operation, error, attempt, budget);
+        publicRetry = undefined;
+        if (error.retryDeadline === undefined) {
+          await this.#waitForRetry(operation, error, attempt, budget);
+        } else if (operation === "download_public") {
+          await this.#waitForRetry(operation, error, attempt, budget);
+          publicRetry = new GitHubStorageError(operation, error.reason, { retryDeadline: error.retryDeadline });
+        }
       }
     }
     throw new GitHubStorageError(operation, "transport");
   }
 
   async #waitForRetry(operation, error, attempt, budget) {
-    if (budget === null || typeof budget !== "object" || !Number.isSafeInteger(budget.delayMilliseconds) || budget.delayMilliseconds < 0) {
+    if (typeof budget?.waitedNanoseconds !== "bigint" || budget.waitedNanoseconds < 0n) {
       throw new Error("GitHub retry delay budget is invalid.");
     }
-    const delay = error.retryDelayMilliseconds
-      ?? transientRetryDelayMilliseconds * 2 ** (attempt - 1);
-    if (delay > maximumRetryDelayMilliseconds || budget.delayMilliseconds + delay > maximumRetryDelayMilliseconds) throw error;
-    budget.delayMilliseconds += delay;
-    try {
-      await this.#wait(delay, this.signal);
-    } catch {
+    const maximumWait = BigInt(maximumRetryDelayMilliseconds) * nanosecondsPerMillisecond;
+    do {
       this.signal?.throwIfAborted();
-      throw new GitHubStorageError(operation, "transport", { retryable: true });
-    }
+      const duration = error.retryDeadline === undefined
+        ? BigInt(transientRetryDelayMilliseconds * 2 ** (attempt - 1)) * nanosecondsPerMillisecond
+        : remainingRetryNanoseconds(error.retryDeadline, this.#elapsedNow, this.#utcNow);
+      if (duration === 0n) return;
+      if (budget.waitedNanoseconds + duration > maximumWait) throw error;
+      const started = this.#elapsedNow();
+      try {
+        await this.#wait(roundUpToMilliseconds(duration), this.signal);
+      } catch {
+        this.signal?.throwIfAborted();
+        throw new GitHubStorageError(operation, "transport", { retryable: true });
+      }
+      const elapsed = this.#elapsedNow() - started;
+      budget.waitedNanoseconds += elapsed < duration ? elapsed : duration;
+    } while (error.retryDeadline !== undefined);
   }
 
   async #readResponse(response, maximumBytes, operation, { boundsFailure = "storage_limit" } = {}) {
@@ -342,13 +434,11 @@ export class GitHubReleaseStore {
   async #apiRequest(path, {
     operation,
     method = "GET",
-    body,
-    requestContentType,
     accept = "application/vnd.github+json",
     allowNotFound = false,
     allowDeleted = false,
     maximumBytes = 2_097_152,
-    retry = method === "GET" || method === "DELETE",
+    budget = { waitedNanoseconds: 0n },
   } = {}) {
     if (!githubOperations.has(operation)) throw new Error("GitHub API operation classification is required.");
     const headers = {
@@ -357,9 +447,11 @@ export class GitHubReleaseStore {
       "x-github-api-version": githubApiVersion,
     };
     if (this.#token !== undefined) headers.authorization = `Bearer ${this.#token}`;
-    if (requestContentType !== undefined) headers["content-type"] = requestContentType;
     const request = async () => {
-      const response = await this.#fetchResponse(`https://api.github.com${path}`, operation, { method, body, headers });
+      const url = `https://api.github.com${path}`;
+      const response = operation === "download_asset"
+        ? await this.#fetchAssetResponse(url, operation, headers, budget)
+        : await this.#fetchResponse(url, operation, { method, headers, retryBudget: budget });
       if (allowNotFound && response.status === 404) {
         await response.body?.cancel?.().catch(() => {});
         return null;
@@ -369,122 +461,109 @@ export class GitHubReleaseStore {
         return Buffer.alloc(0);
       }
       if (!response.ok) {
-        const failure = await classifyHttpFailure(response, operation);
+        const failure = await this.#httpFailure(response, operation);
         await response.body?.cancel?.().catch(() => {});
         throw failure;
       }
       return this.#readResponse(response, maximumBytes, operation);
     };
-    return retry ? this.#retry(operation, request) : request();
+    return this.#retry(operation, request, budget);
   }
 
-  async #uploadRequest(releaseId, name, bytes) {
+  async #postResponse(target, operation, body, requestContentType, budget) {
     this.#requireWriteToken();
-    const response = await this.#fetchResponse(
-      `https://uploads.github.com/repos/${this.repository}/releases/${releaseId}/assets?name=${encodeURIComponent(name)}`,
-      "upload_asset",
-      {
-        method: "POST",
-        body: bytes,
-        headers: {
-          accept: "application/vnd.github+json",
-          authorization: `Bearer ${this.#token}`,
-          "content-type": "application/octet-stream",
-          "user-agent": this.#userAgent,
-          "x-github-api-version": githubApiVersion,
-        },
+    const response = await this.#fetchResponse(target, operation, {
+      method: "POST",
+      body,
+      retryBudget: budget,
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: `Bearer ${this.#token}`,
+        "content-type": requestContentType,
+        "user-agent": this.#userAgent,
+        "x-github-api-version": githubApiVersion,
       },
-    );
-    if (!response.ok) {
-      const failure = await classifyHttpFailure(response, "upload_asset");
-      await response.body?.cancel?.().catch(() => {});
-      throw failure;
+    });
+    if (response.ok) return response;
+
+    const failure = await this.#httpFailure(response, operation);
+    let duplicate = false;
+    if (response.status === 422) {
+      if (operation === "upload_asset") duplicate = true;
+      else {
+        try {
+          const value = parseJson(await readBounded(response, 65_536), "GitHub Release conflict response");
+          duplicate = Array.isArray(value?.errors) && value.errors.some((entry) => (
+            entry?.code === "already_exists" && entry.resource === "Release" && entry.field === "tag_name"
+          ));
+        } catch {
+          this.signal?.throwIfAborted();
+        }
+      }
     }
-    return this.#readResponse(response, 2_097_152, "upload_asset");
+    await response.body?.cancel?.().catch(() => {});
+    this.signal?.throwIfAborted();
+    if (failure.retryable || duplicate) throw new GitHubPostReconciliationRequired(failure);
+    throw failure;
   }
 
   async #downloadPublic(tag, name) {
-    return this.#retry("download_public", async () => {
-      const response = await this.#fetchResponse(publicAssetUrl(this.repository, tag, name), "download_public", {
-        headers: {
-          accept: "application/octet-stream",
-          "user-agent": this.#userAgent,
-        },
-      });
+    const budget = { waitedNanoseconds: 0n };
+    return this.#retry("download_public", async (retryFailure) => {
+      const response = await this.#fetchAssetResponse(publicAssetUrl(this.repository, tag, name), "download_public", {
+        accept: "application/octet-stream",
+        "user-agent": this.#userAgent,
+      }, budget, { retryFailure });
       if (!response.ok) {
-        const failure = await classifyHttpFailure(response, "download_public");
+        const failure = await this.#httpFailure(response, "download_public");
         await response.body?.cancel?.().catch(() => {});
         throw failure;
       }
       return this.#readResponse(response, this.#maximumArtifactBytes, "download_public");
-    });
+    }, budget);
   }
 
   async #downloadPublicRange(identity, range) {
     if (!Number.isSafeInteger(range?.from) || !Number.isSafeInteger(range?.until) || range.from < 0 || range.from >= range.until || range.until > identity.bytes) {
       throw new Error("Market-data byte range is invalid.");
     }
-    return this.#retry("download_public", async () => {
-      let target = publicAssetUrl(this.repository, identity.releaseTag, identity.assetName);
-      for (let redirects = 0; redirects <= 5; redirects += 1) {
-        const response = await this.#fetchResponse(target, "download_public", {
-          headers: {
-            accept: "application/octet-stream",
-            "accept-encoding": "identity",
-            range: `bytes=${range.from}-${range.until - 1}`,
-            "user-agent": this.#userAgent,
-          },
-          redirect: "manual",
-        });
-        if ([301, 302, 303, 307, 308].includes(response.status)) {
-          const location = response.headers?.get?.("location");
-          await response.body?.cancel?.().catch(() => {});
-          if (typeof location !== "string" || redirects === 5) {
-            throw new GitHubStorageError("download_public", "invalid_response", { invalidResponseDetail: "redirect" });
-          }
-          let redirected;
-          try {
-            redirected = new URL(location, target);
-          } catch {
-            throw new GitHubStorageError("download_public", "invalid_response", { invalidResponseDetail: "redirect" });
-          }
-          if (redirected.protocol !== "https:") {
-            throw new GitHubStorageError("download_public", "invalid_response", { invalidResponseDetail: "redirect" });
-          }
-          target = redirected.toString();
-          continue;
-        }
-        if (response.status !== 206) {
-          const failure = response.ok
-            ? new GitHubStorageError("download_public", "request_rejected")
-            : await classifyHttpFailure(response, "download_public");
-          await response.body?.cancel?.().catch(() => {});
-          throw failure;
-        }
-        if (
-          response.headers?.get?.("content-range") !== `bytes ${range.from}-${range.until - 1}/${identity.bytes}`
-          || ![null, "identity"].includes(response.headers?.get?.("content-encoding"))
-        ) {
-          await response.body?.cancel?.().catch(() => {});
-          throw new StoredDataIntegrityError();
-        }
-        const expectedBytes = range.until - range.from;
-        const contentLength = response.headers?.get?.("content-length");
-        if (contentLength !== null && (!/^[0-9]+$/u.test(contentLength) || BigInt(contentLength) !== BigInt(expectedBytes))) {
-          await response.body?.cancel?.().catch(() => {});
-          throw new StoredDataIntegrityError();
-        }
-        const bytes = await this.#readResponse(
-          response,
-          expectedBytes,
-          "download_public",
-          { boundsFailure: "integrity" },
-        );
-        if (bytes.byteLength !== expectedBytes) throw new StoredDataIntegrityError();
-        return bytes;
+    const budget = { waitedNanoseconds: 0n };
+    return this.#retry("download_public", async (retryFailure) => {
+      const response = await this.#fetchAssetResponse(publicAssetUrl(this.repository, identity.releaseTag, identity.assetName), "download_public", {
+        accept: "application/octet-stream",
+        "accept-encoding": "identity",
+        range: `bytes=${range.from}-${range.until - 1}`,
+        "user-agent": this.#userAgent,
+      }, budget, { ranged: true, retryFailure });
+      if (response.status !== 206) {
+        const failure = response.ok
+          ? new GitHubStorageError("download_public", "request_rejected")
+          : await this.#httpFailure(response, "download_public");
+        await response.body?.cancel?.().catch(() => {});
+        throw failure;
       }
-      throw new GitHubStorageError("download_public", "invalid_response", { invalidResponseDetail: "redirect" });
-    });
+      if (
+        response.headers?.get?.("content-range") !== `bytes ${range.from}-${range.until - 1}/${identity.bytes}`
+        || ![null, "identity"].includes(response.headers?.get?.("content-encoding"))
+      ) {
+        await response.body?.cancel?.().catch(() => {});
+        throw new StoredDataIntegrityError();
+      }
+      const expectedBytes = range.until - range.from;
+      const contentLength = response.headers?.get?.("content-length");
+      if (contentLength !== null && (!/^[0-9]+$/u.test(contentLength) || BigInt(contentLength) !== BigInt(expectedBytes))) {
+        await response.body?.cancel?.().catch(() => {});
+        throw new StoredDataIntegrityError();
+      }
+      const bytes = await this.#readResponse(
+        response,
+        expectedBytes,
+        "download_public",
+        { boundsFailure: "integrity" },
+      );
+      if (bytes.byteLength !== expectedBytes) throw new StoredDataIntegrityError();
+      return bytes;
+    }, budget);
   }
 
   #validateResponse(operation, invalidResponseDetail, action) {
@@ -495,11 +574,12 @@ export class GitHubReleaseStore {
     }
   }
 
-  async #getRelease(tag) {
+  async #getRelease(tag, budget) {
     if (this.#releases.has(tag)) return this.#releases.get(tag);
     const bytes = await this.#apiRequest(`/repos/${this.repository}/releases/tags/${encodeURIComponent(tag)}`, {
       operation: "get_release",
       allowNotFound: true,
+      budget,
     });
     const release = bytes === null
       ? null
@@ -510,44 +590,49 @@ export class GitHubReleaseStore {
 
   async #ensureRelease(tag) {
     this.#requireWriteToken();
-    const existing = await this.#getRelease(tag);
+    const budget = { waitedNanoseconds: 0n };
+    const existing = await this.#getRelease(tag, budget);
     if (existing) return requireMutableRelease(existing);
     const requestBody = Buffer.from(JSON.stringify({ tag_name: tag, name: tag, draft: false, prerelease: false }), "utf8");
-    const budget = { delayMilliseconds: 0 };
     for (let attempt = 1; attempt <= maximumRequestAttempts; attempt += 1) {
+      let response;
       try {
-        const bytes = await this.#apiRequest(`/repos/${this.repository}/releases`, {
-          operation: "create_release",
-          method: "POST",
-          body: requestBody,
-          requestContentType: "application/vnd.github+json",
-          retry: false,
-        });
-        const release = this.#validateResponse(
+        response = await this.#postResponse(
+          `https://api.github.com/repos/${this.repository}/releases`,
           "create_release",
-          "release_metadata",
-          () => validateRelease(parseJson(bytes, "GitHub release creation response"), tag),
+          requestBody,
+          "application/vnd.github+json",
+          budget,
         );
-        const mutable = requireMutableRelease(release);
-        this.#releases.set(tag, mutable);
-        return mutable;
       } catch (error) {
+        if (!(error instanceof GitHubPostReconciliationRequired)) throw error;
         this.#releases.delete(tag);
-        const reconciled = await this.#getRelease(tag);
+        const reconciled = await this.#getRelease(tag, budget);
         if (reconciled !== null) return requireMutableRelease(reconciled);
-        if (!(error instanceof GitHubStorageError) || !error.retryable || attempt === maximumRequestAttempts) throw error;
-        await this.#waitForRetry("create_release", error, attempt, budget);
+        if (!error.retryable || attempt === maximumRequestAttempts) throw error;
+        if (error.retryDeadline === undefined) await this.#waitForRetry("create_release", error, attempt, budget);
+        continue;
       }
+      const bytes = await this.#readResponse(response, 2_097_152, "create_release");
+      const release = this.#validateResponse(
+        "create_release",
+        "release_metadata",
+        () => validateRelease(parseJson(bytes, "GitHub release creation response"), tag),
+      );
+      const mutable = requireMutableRelease(release);
+      this.#releases.set(tag, mutable);
+      return mutable;
     }
     throw new GitHubStorageError("create_release", "transport");
   }
 
-  async #listAssets(releaseId) {
+  async #listAssets(releaseId, budget) {
     if (this.#assets.has(releaseId)) return this.#assets.get(releaseId);
     const output = [];
     for (let page = 1; page <= 11; page += 1) {
       const bytes = await this.#apiRequest(`/repos/${this.repository}/releases/${releaseId}/assets?per_page=100&page=${page}`, {
         operation: "list_assets",
+        budget,
       });
       const values = this.#validateResponse("list_assets", "asset_list", () => {
         const values = parseJson(bytes, "GitHub release asset list");
@@ -571,17 +656,18 @@ export class GitHubReleaseStore {
     return output;
   }
 
-  async #refreshAssets(releaseId) {
+  async #refreshAssets(releaseId, budget) {
     this.#assets.delete(releaseId);
-    return this.#listAssets(releaseId);
+    return this.#listAssets(releaseId, budget);
   }
 
-  async #downloadAsset(asset) {
+  async #downloadAsset(asset, budget) {
     if (asset.size > this.#maximumArtifactBytes) throw new GitHubStorageError("download_asset", "storage_limit");
     return this.#apiRequest(`/repos/${this.repository}/releases/assets/${asset.id}`, {
       operation: "download_asset",
       accept: "application/octet-stream",
       maximumBytes: this.#maximumArtifactBytes,
+      budget,
     });
   }
 
@@ -620,14 +706,14 @@ export class GitHubReleaseStore {
     return bytes;
   }
 
-  async #verifyImmutableAsset(releaseId, asset, bytes) {
+  async #verifyImmutableAsset(releaseId, asset, bytes, budget) {
     if (asset.state !== "uploaded" || asset.size !== bytes.byteLength) {
       throw new GitHubStorageError("upload_asset", "immutable_conflict");
     }
     const expectedDigest = sha256Hex(bytes);
     const evidence = this.#verifiedAsset(releaseId, asset, expectedDigest);
     if (evidence?.bytes !== null && evidence?.bytes !== undefined) return Buffer.from(evidence.bytes);
-    const stored = await this.#downloadAsset(asset);
+    const stored = await this.#downloadAsset(asset, budget);
     if (!stored.equals(bytes)) throw new GitHubStorageError("upload_asset", "immutable_conflict");
     if (asset.digest !== null && asset.digest !== `sha256:${expectedDigest}`) {
       throw new GitHubStorageError("upload_asset", "immutable_conflict");
@@ -636,20 +722,20 @@ export class GitHubReleaseStore {
     return stored;
   }
 
-  async #confirmAssetAbsent(releaseId, name) {
-    const assets = await this.#refreshAssets(releaseId);
+  async #confirmAssetAbsent(releaseId, name, budget) {
+    const assets = await this.#refreshAssets(releaseId, budget);
     if (assets.some((asset) => asset.name === name)) throw new GitHubStorageError("upload_asset", "immutable_conflict");
     return assets;
   }
 
-  async #reconcileUpload(release, name, bytes) {
-    const assets = await this.#refreshAssets(release.id);
+  async #reconcileUpload(release, name, bytes, budget) {
+    const assets = await this.#refreshAssets(release.id, budget);
     const asset = assets.find((candidate) => candidate.name === name);
     if (asset === undefined) return { status: "absent", assets };
     if (asset.state === "incomplete") return { status: "incomplete", asset, assets };
     return {
       status: "uploaded",
-      bytes: await this.#verifyImmutableAsset(release.id, asset, bytes),
+      bytes: await this.#verifyImmutableAsset(release.id, asset, bytes, budget),
       asset,
       assets,
     };
@@ -657,53 +743,64 @@ export class GitHubReleaseStore {
 
   async #uploadImmutable(release, name, bytes) {
     this.#requireWriteToken();
-    let assets = await this.#listAssets(release.id);
+    const budget = { waitedNanoseconds: 0n };
+    let assets = await this.#listAssets(release.id, budget);
     let existing = assets.find((asset) => asset.name === name);
-    if (existing?.state === "uploaded") return this.#verifyImmutableAsset(release.id, existing, bytes);
+    if (existing?.state === "uploaded") return this.#verifyImmutableAsset(release.id, existing, bytes, budget);
     if (existing?.state === "incomplete") {
-      await this.#deleteAsset(release.id, existing);
-      assets = await this.#confirmAssetAbsent(release.id, name);
+      await this.#deleteAsset(release.id, existing, budget);
+      assets = await this.#confirmAssetAbsent(release.id, name, budget);
     }
     if (assets.length >= maximumMarketDataAssetsPerRelease) throw new GitHubStorageError("upload_asset", "storage_limit");
 
-    const budget = { delayMilliseconds: 0 };
     for (let attempt = 1; attempt <= maximumRequestAttempts; attempt += 1) {
+      let response;
       try {
-        const uploadedBytes = await this.#uploadRequest(release.id, name, bytes);
-        const uploaded = this.#validateResponse("upload_asset", "asset_metadata", () => {
-          const value = validateAsset(parseJson(uploadedBytes, "GitHub asset upload response"));
-          if (value.name !== name || value.size !== bytes.byteLength) {
-            throw new Error("GitHub asset upload identity is invalid.");
-          }
-          return value;
-        });
-        const stored = await this.#verifyImmutableAsset(release.id, uploaded, bytes);
-        assets.push(uploaded);
-        this.#assets.set(release.id, assets);
-        return stored;
+        response = await this.#postResponse(
+          `https://uploads.github.com/repos/${this.repository}/releases/${release.id}/assets?name=${encodeURIComponent(name)}`,
+          "upload_asset",
+          bytes,
+          "application/octet-stream",
+          budget,
+        );
       } catch (error) {
-        const reconciled = await this.#reconcileUpload(release, name, bytes);
+        if (!(error instanceof GitHubPostReconciliationRequired)) throw error;
+        const reconciled = await this.#reconcileUpload(release, name, bytes, budget);
         if (reconciled.status === "uploaded") return reconciled.bytes;
         assets = reconciled.assets;
         if (reconciled.status === "incomplete") {
-          await this.#deleteAsset(release.id, reconciled.asset);
-          assets = await this.#confirmAssetAbsent(release.id, name);
+          await this.#deleteAsset(release.id, reconciled.asset, budget);
+          assets = await this.#confirmAssetAbsent(release.id, name, budget);
         }
         if (assets.length >= maximumMarketDataAssetsPerRelease) throw new GitHubStorageError("upload_asset", "storage_limit");
-        if (!(error instanceof GitHubStorageError) || !error.retryable || attempt === maximumRequestAttempts) throw error;
-        await this.#waitForRetry("upload_asset", error, attempt, budget);
+        if (!error.retryable || attempt === maximumRequestAttempts) throw error;
+        if (error.retryDeadline === undefined) await this.#waitForRetry("upload_asset", error, attempt, budget);
+        continue;
       }
+      const uploadedBytes = await this.#readResponse(response, 2_097_152, "upload_asset");
+      const uploaded = this.#validateResponse("upload_asset", "asset_metadata", () => {
+        const value = validateAsset(parseJson(uploadedBytes, "GitHub asset upload response"));
+        if (value.name !== name || value.size !== bytes.byteLength) {
+          throw new Error("GitHub asset upload identity is invalid.");
+        }
+        return value;
+      });
+      const stored = await this.#verifyImmutableAsset(release.id, uploaded, bytes, budget);
+      assets.push(uploaded);
+      this.#assets.set(release.id, assets);
+      return stored;
     }
     throw new GitHubStorageError("upload_asset", "transport");
   }
 
-  async #deleteAsset(releaseId, asset) {
+  async #deleteAsset(releaseId, asset, budget) {
     this.#requireWriteToken();
     await this.#apiRequest(`/repos/${this.repository}/releases/assets/${asset.id}`, {
       operation: "delete_asset",
       method: "DELETE",
       allowDeleted: true,
       maximumBytes: 1_024,
+      budget,
     });
     const assets = this.#assets.get(releaseId);
     if (assets) {

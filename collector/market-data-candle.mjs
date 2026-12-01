@@ -71,7 +71,11 @@ export function validateSwapPositionOrder(first, last, firstLabel, lastLabel, id
 export function validateCandleSwapSpan(first, last, tradeCount) {
   const order = validateSwapPositionOrder(first, last, "candle.firstSource", "candle.lastSource");
   const count = BigInt(tradeCount);
-  if (count === 1n && order !== 0 || count > 1n && order === 0) throw new Error("Candle trade count does not match its source span.");
+  const exceedsBlockSpan = first.blockNumber === last.blockNumber
+    && count > BigInt(last.logIndex) - BigInt(first.logIndex) + 1n;
+  if (count === 1n && order !== 0 || count > 1n && order === 0 || exceedsBlockSpan) {
+    throw new Error("Candle trade count does not match its source span.");
+  }
 }
 
 export function validateMarketDataCandle(value, { expectedDay, coverage } = {}) {

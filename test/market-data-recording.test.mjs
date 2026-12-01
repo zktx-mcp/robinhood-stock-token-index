@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -8,6 +8,7 @@ import { encodeArtifact } from "../collector/canonical.mjs";
 import {
   decodeRobinhoodFixtureConfiguration,
   loadRobinhoodFixtureConfiguration,
+  robinhoodRegistry,
 } from "./index-profiles.mjs";
 import { derivePoolId } from "../collector/pool-key.mjs";
 import {
@@ -34,8 +35,10 @@ import {
 } from "../collector/market-data-files.mjs";
 import { physicalAssetIdentity } from "../collector/market-data-assets.mjs";
 import { DirectoryStore } from "../storage/directory-store.mjs";
+import { StoredDataIntegrityError } from "../storage/storage-error.mjs";
 import { runMarketDataCollectOperation } from "../collector/market-data-operation.mjs";
 import { verifyMarketDataRecording } from "../collector/market-data-verifier.mjs";
+import { nativeEthAddress } from "../collector/market-data-configuration.mjs";
 
 function result(base, kind, fromTimestamp, untilTimestamp, fromBlock, untilBlock, candles = []) {
   return {
@@ -294,6 +297,88 @@ test("root-last publication records and reads one complete clean launch", async 
     root: recording.publicationRecord.nextRoot,
     status: "verified",
   });
+});
+
+test("stored same-block trade counts are checked on canonical and exact derived reads", async (t) => {
+  const fixtures = JSON.parse(await readFile(new URL("./fixtures/invalid-candle-trade-count.json", import.meta.url), "utf8"));
+  const admittedConfiguration = await loadRobinhoodFixtureConfiguration();
+  const maximumBytes = 10_000_000;
+  for (const { resolution, assets } of fixtures) {
+    await t.test(resolution, async (t) => {
+      const root = await mkdtemp(join(tmpdir(), "market-data-invalid-trade-count-"));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const store = new DirectoryStore({ root, maximumArtifactBytes: maximumBytes });
+      for (const { identity, bytes } of assets) {
+        await store.writeMarketDataAsset(identity, Buffer.from(bytes, "base64"));
+      }
+      const reader = createMarketDataReader({ configuration: admittedConfiguration.configuration, store, maximumBytes });
+      assert.equal((await reader.selectedRoot()).root.publicationSequence, 1);
+      await assert.rejects(reader.readResolution({
+        baseCurrencyAddress: nativeEthAddress,
+        month: "2026-08",
+        resolution,
+      }), StoredDataIntegrityError);
+      if (resolution === "1m") {
+        await assert.rejects(verifyMarketDataRecording({ admittedConfiguration, store }), StoredDataIntegrityError);
+      }
+    });
+  }
+});
+
+test("stored candle prices agree with their volumes and trade counts on canonical and exact derived reads", async (t) => {
+  const raw = JSON.parse(await readFile(robinhoodRegistry, "utf8"));
+  raw.baseCurrencies = { [nativeEthAddress]: raw.baseCurrencies[nativeEthAddress] };
+  const admittedConfiguration = decodeRobinhoodFixtureConfiguration(marketDataConfigurationBytes(raw));
+  const singleTradeFixtures = JSON.parse(await readFile(new URL("./fixtures/invalid-single-trade-price.json", import.meta.url), "utf8"));
+  const multipleTradeFixtures = JSON.parse(await readFile(new URL("./fixtures/invalid-multiple-trade-candles.json", import.meta.url), "utf8"));
+  const unpricedTradeFixtures = JSON.parse(await readFile(new URL("./fixtures/invalid-unpriced-candle-volumes.json", import.meta.url), "utf8"));
+  const fixtures = [
+    ...singleTradeFixtures.map((fixture) => ({ ...fixture, derivedOnly: fixture.variant === "only derived prices wrong" })),
+    ...multipleTradeFixtures,
+    ...unpricedTradeFixtures,
+  ];
+  const maximumBytes = 10_000_000;
+  for (const { variant, derivedOnly, expectedCanonical, assets } of fixtures) {
+    await t.test(variant, async (t) => {
+      const root = await mkdtemp(join(tmpdir(), "market-data-invalid-price-"));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const store = new DirectoryStore({ root, maximumArtifactBytes: maximumBytes });
+      for (const { identity, bytes } of assets) {
+        await store.writeMarketDataAsset(identity, Buffer.from(bytes, "base64"));
+      }
+      const reader = createMarketDataReader({ configuration: admittedConfiguration.configuration, store, maximumBytes });
+      const selected = await reader.selectedRoot();
+      assert.equal(selected.root.publicationSequence, 1);
+      for (const resolution of ["1m", "15m"]) {
+        await t.test(resolution, async () => {
+          const read = reader.readResolution({ baseCurrencyAddress: nativeEthAddress, month: "2026-08", resolution });
+          if (derivedOnly && resolution === "1m") {
+            const result = await read;
+            assert.deepEqual(result.root, selected.identity);
+            const [candle] = result.files.flatMap(({ value }) => value.candles);
+            if (expectedCanonical !== undefined) {
+              assert.deepEqual(candle, expectedCanonical);
+              return;
+            }
+            for (const field of ["open", "low"]) {
+              assert.deepEqual(candle[field], { numerator: "1", denominator: "1" });
+            }
+            for (const field of ["close", "high"]) {
+              assert.deepEqual(candle[field], { numerator: candle.tradeCount === 1 ? "1" : "3", denominator: "1" });
+            }
+            assert.equal(candle.quoteVolumeRaw, candle.tradeCount === 1 ? "1000000" : "4000000");
+          } else {
+            await assert.rejects(read, StoredDataIntegrityError);
+          }
+        });
+      }
+      if (!derivedOnly) {
+        await t.test("verify", async () => {
+          await assert.rejects(verifyMarketDataRecording({ admittedConfiguration, store }), StoredDataIntegrityError);
+        });
+      }
+    });
+  }
 });
 
 test("publication rejects a root reference that differs from its packed member before selection", async () => {
