@@ -14,6 +14,7 @@ import { baseMonthLogicalId, baseResolutionLogicalId } from "./market-data-file-
 import { parseMarketDataLogicalId } from "./market-data-file-identity.mjs";
 import { validateSelectionStateProjection } from "./market-data-selection.mjs";
 import { StoredDataIntegrityError } from "../storage/storage-error.mjs";
+import { diagnosticError, emitDiagnostic } from "./diagnostics.mjs";
 
 function storedData(action) {
   try {
@@ -46,11 +47,23 @@ export function createMarketDataReader({ configuration, store, maximumBytes }) {
     return matches[0];
   }
   async function readMember(root, reference, validator) {
-    const entry = selectedAsset(root, reference);
-    const identity = await provePhysicalAsset(entry);
-    const gzipBytes = await store.readMarketDataAsset(identity, { from: reference.from, until: reference.until });
-    const value = storedData(() => decodeStoredMember(reference, gzipBytes, maximumBytes, configuration));
-    return storedData(() => validator(value, configuration));
+    try {
+      const entry = selectedAsset(root, reference);
+      const identity = await provePhysicalAsset(entry);
+      const gzipBytes = await store.readMarketDataAsset(identity, { from: reference.from, until: reference.until });
+      const value = storedData(() => decodeStoredMember(reference, gzipBytes, maximumBytes, configuration));
+      return storedData(() => validator(value, configuration));
+    } catch (error) {
+      emitDiagnostic("member_read_failed", {
+        assetSha256: reference?.assetSha256,
+        error: diagnosticError(error),
+        from: reference?.from,
+        logicalId: reference?.logicalId,
+        rootSequence: root?.publicationSequence,
+        until: reference?.until,
+      });
+      throw error;
+    }
   }
   async function readLogicalMember(root, reference) {
     const identity = storedData(() => parseMarketDataLogicalId(reference.logicalId));

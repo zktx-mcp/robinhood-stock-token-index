@@ -20,6 +20,7 @@ import {
   validateRpcUrl,
 } from "./collector/rpc-endpoint.mjs";
 import { createStore } from "./storage/create-store.mjs";
+import { diagnosticCounters, diagnosticError, emitDiagnostic, setDiagnosticSink } from "./collector/diagnostics.mjs";
 
 const operations = new Set(["collect", "read", "repair", "verify"]);
 const flags = new Set([
@@ -231,17 +232,30 @@ export async function main(argv, {
   return envelope;
 }
 
+// Stack frames name the failing code path. Only frame lines are kept; file paths are the checkout's own sources.
+function stackFrames(error) {
+  return typeof error?.stack === "string"
+    ? error.stack.split("\n").filter((line) => line.trimStart().startsWith("at ")).slice(0, 20)
+      .map((line) => line.trim().replaceAll(`file://${process.cwd()}/`, ""))
+    : [];
+}
+
 async function runCli() {
   const controller = new AbortController();
   const abort = () => controller.abort(new Error("Operation cancelled."));
+  const started = Date.now();
+  setDiagnosticSink((line) => process.stderr.write(line));
+  emitDiagnostic("command_started", { operation: process.argv[2] ?? null });
   process.once("SIGINT", abort);
   process.once("SIGTERM", abort);
   try {
     await main(process.argv.slice(2), { signal: controller.signal });
   } catch (error) {
+    emitDiagnostic("command_failed", { error: diagnosticError(error), stack: stackFrames(error) });
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     process.exitCode = 1;
   } finally {
+    emitDiagnostic("command_finished", { counters: diagnosticCounters(), durationMilliseconds: Date.now() - started, exitCode: process.exitCode ?? 0 });
     process.removeListener("SIGINT", abort);
     process.removeListener("SIGTERM", abort);
   }

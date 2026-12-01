@@ -15,6 +15,7 @@ import {
   recoverMarketDataPublication,
 } from "./market-data-publication.mjs";
 import { maximumMarketDataAssetBytes } from "./market-data-assets.mjs";
+import { diagnosticError, emitDiagnostic } from "./diagnostics.mjs";
 
 function sameValue(left, right) {
   return canonicalBytes(left).equals(canonicalBytes(right));
@@ -58,7 +59,26 @@ async function preparePhase({
   })).preparedPhase;
 }
 
-async function executeDurablePhase({
+async function executeDurablePhase(input) {
+  const started = Date.now();
+  const facts = {
+    phase: input.preparedPhase.phase,
+    previousSequence: input.selected?.root.publicationSequence ?? null,
+    ranges: input.preparedPhase.ranges?.length ?? 0,
+    replay: input.pendingPublicationRecord !== null,
+  };
+  emitDiagnostic("phase_started", facts);
+  try {
+    const result = await executeDurablePhaseOnce(input);
+    emitDiagnostic("phase_finished", { ...facts, durationMilliseconds: Date.now() - started, status: result.status });
+    return result;
+  } catch (error) {
+    emitDiagnostic("phase_failed", { ...facts, durationMilliseconds: Date.now() - started, error: diagnosticError(error) });
+    throw error;
+  }
+}
+
+async function executeDurablePhaseOnce({
   admittedConfiguration,
   executeSharedPhase,
   onEndpointFailure,
@@ -151,6 +171,7 @@ export async function runMarketDataCollectOperation({
     signal,
     store,
   });
+  emitDiagnostic("recovery_finished", { status: recovery.status, pendingPhase: recovery.publicationRecord?.phase ?? null });
   let selected = await reader(admittedConfiguration, store).selection();
   let prepared;
   let pendingPublicationRecord = null;

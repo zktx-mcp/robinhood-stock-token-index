@@ -8,6 +8,7 @@ import {
   validatePhysicalAssetIdentity,
 } from "../collector/market-data-assets.mjs";
 import { nanosecondsPerMillisecond, parseRetryAfter, remainingRetryNanoseconds, roundUpToMilliseconds } from "../collector/http-retry-after.mjs";
+import { countDiagnostic, diagnosticError, diagnosticHeaders, diagnosticHost, emitDiagnostic } from "../collector/diagnostics.mjs";
 import { StoredDataIntegrityError } from "./storage-error.mjs";
 
 const repositoryPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -301,7 +302,7 @@ export class GitHubReleaseStore {
     }
   }
 
-  async #fetchAssetResponse(url, operation, initialHeaders, budget, { ranged = false, retryFailure } = {}) {
+  async #fetchAssetResponse(url, operation, initialHeaders, budget, { ranged = false, retryFailure, trace } = {}) {
     let target = new URL(url);
     const headers = { ...initialHeaders };
     const maximumRedirects = ranged ? 5 : 20;
@@ -320,6 +321,7 @@ export class GitHubReleaseStore {
         assetWait,
         responseTimeout,
       });
+      trace?.push({ host: diagnosticHost(target.href), status: response.status });
       if (!redirectStatuses.has(response.status)) return response;
       const location = response.headers?.get?.("location");
       if (!ranged && (location === null || location === undefined)) return response;
@@ -351,6 +353,18 @@ export class GitHubReleaseStore {
   }
 
   async #httpFailure(response, operation) {
+    const failure = await this.#classifyHttpFailure(response, operation);
+    emitDiagnostic("github_http_failure", {
+      headers: diagnosticHeaders(response),
+      operation,
+      reason: failure.reason,
+      retryable: failure.retryable,
+      status: response.status,
+    });
+    return failure;
+  }
+
+  async #classifyHttpFailure(response, operation) {
     const receivedAt = this.#elapsedNow();
     if (response.status === 429 || await responseIndicatesSecondaryRateLimit(response)) {
       const retryAfter = parseRetryAfter(response.headers?.get?.("retry-after"), receivedAt);
@@ -377,7 +391,16 @@ export class GitHubReleaseStore {
         return await action(publicRetry);
       } catch (error) {
         this.signal?.throwIfAborted();
-        if (!(error instanceof GitHubStorageError) || !error.retryable || attempt === maximumRequestAttempts) throw error;
+        const willRetry = error instanceof GitHubStorageError && error.retryable && attempt < maximumRequestAttempts;
+        emitDiagnostic("github_attempt_failed", {
+          attempt,
+          error: diagnosticError(error),
+          hasRetryDeadline: error?.retryDeadline !== undefined,
+          operation,
+          waitedMilliseconds: Number(budget.waitedNanoseconds / nanosecondsPerMillisecond),
+          willRetry,
+        });
+        if (!willRetry) throw error;
         publicRetry = undefined;
         if (error.retryDeadline === undefined) {
           await this.#waitForRetry(operation, error, attempt, budget);
@@ -528,14 +551,26 @@ export class GitHubReleaseStore {
       throw new Error("Market-data byte range is invalid.");
     }
     const budget = { waitedNanoseconds: 0n };
+    const request = {
+      assetBytes: identity.bytes,
+      assetName: identity.assetName,
+      range: `${range.from}-${range.until - 1}`,
+      releaseTag: identity.releaseTag,
+    };
     return this.#retry("download_public", async (retryFailure) => {
+      countDiagnostic("range_request");
+      const trace = [];
       const response = await this.#fetchAssetResponse(publicAssetUrl(this.repository, identity.releaseTag, identity.assetName), "download_public", {
         accept: "application/octet-stream",
         "accept-encoding": "identity",
         range: `bytes=${range.from}-${range.until - 1}`,
         "user-agent": this.#userAgent,
-      }, budget, { ranged: true, retryFailure });
+      }, budget, { ranged: true, retryFailure, trace });
+      const invalid = (problem) => emitDiagnostic("range_response_invalid", {
+        ...request, headers: diagnosticHeaders(response), hops: trace, problem, status: response.status,
+      });
       if (response.status !== 206) {
+        emitDiagnostic("range_unexpected_status", { ...request, headers: diagnosticHeaders(response), hops: trace, status: response.status });
         const failure = response.ok
           ? new GitHubStorageError("download_public", "request_rejected")
           : await this.#httpFailure(response, "download_public");
@@ -546,22 +581,36 @@ export class GitHubReleaseStore {
         response.headers?.get?.("content-range") !== `bytes ${range.from}-${range.until - 1}/${identity.bytes}`
         || ![null, "identity"].includes(response.headers?.get?.("content-encoding"))
       ) {
+        invalid("content_range_or_encoding");
         await response.body?.cancel?.().catch(() => {});
         throw new StoredDataIntegrityError();
       }
       const expectedBytes = range.until - range.from;
       const contentLength = response.headers?.get?.("content-length");
       if (contentLength !== null && (!/^[0-9]+$/u.test(contentLength) || BigInt(contentLength) !== BigInt(expectedBytes))) {
+        invalid("content_length");
         await response.body?.cancel?.().catch(() => {});
         throw new StoredDataIntegrityError();
       }
-      const bytes = await this.#readResponse(
-        response,
-        expectedBytes,
-        "download_public",
-        { boundsFailure: "integrity" },
-      );
-      if (bytes.byteLength !== expectedBytes) throw new StoredDataIntegrityError();
+      let bytes;
+      try {
+        bytes = await this.#readResponse(
+          response,
+          expectedBytes,
+          "download_public",
+          { boundsFailure: "integrity" },
+        );
+      } catch (error) {
+        emitDiagnostic("range_body_read_failed", { ...request, error: diagnosticError(error), hops: trace, status: response.status });
+        throw error;
+      }
+      if (bytes.byteLength !== expectedBytes) {
+        emitDiagnostic("range_response_invalid", {
+          ...request, hops: trace, problem: "body_length", receivedBytes: bytes.byteLength, status: response.status,
+        });
+        throw new StoredDataIntegrityError();
+      }
+      countDiagnostic("range_ok");
       return bytes;
     }, budget);
   }
