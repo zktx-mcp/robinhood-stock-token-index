@@ -219,6 +219,46 @@ test("a redirected public Range follows 503 Retry-After in its own retry budget"
   }
 });
 
+test("a public Range answered with the asset host's non-standard 618 retries through a new redirect", async () => {
+  const bytes = Buffer.from("first-membersecond-member");
+  const identity = dataIdentity(bytes);
+  const range = { from: 12, until: 18 };
+  const requests = [];
+  let now = 0;
+  let signed = 0;
+  const store = new GitHubReleaseStore({
+    repository: "owner/index",
+    userAgent: "robinhood-token-index",
+    maximumArtifactBytes: 1_000_000,
+    utcNowImplementation: () => now,
+    elapsedNowImplementation: () => BigInt(now) * 1_000_000n,
+    waitImplementation: async (milliseconds) => { now += milliseconds; },
+    fetchImplementation: async (target) => {
+      const url = new URL(target);
+      requests.push({ host: url.hostname, path: url.pathname, now });
+      if (url.hostname === "github.com") {
+        signed += 1;
+        return new Response(null, { status: 302, headers: { location: `https://objects.example/signed-${signed}` } });
+      }
+      // Fetch's Response constructor refuses statuses above 599; the observed host still sends one.
+      if (url.pathname === "/signed-1") {
+        return { status: 618, ok: false, headers: new Headers({ "retry-after": "0" }), body: null };
+      }
+      return new Response(bytes.subarray(range.from, range.until), {
+        status: 206,
+        headers: { "content-range": `bytes 12-17/${bytes.byteLength}` },
+      });
+    },
+  });
+  assert.deepEqual(await store.readMarketDataAsset(identity, range), bytes.subarray(range.from, range.until));
+  assert.deepEqual(requests.map(({ host, path, now }) => `${now} ${host}${path}`), [
+    `0 github.com/owner/index/releases/download/${identity.releaseTag}/${identity.assetName}`,
+    "0 objects.example/signed-1",
+    `1000 github.com/owner/index/releases/download/${identity.releaseTag}/${identity.assetName}`,
+    "1000 objects.example/signed-2",
+  ]);
+});
+
 test("UTC correction does not shorten a relative GitHub redirect wait", async () => {
   const bytes = Buffer.from("first-membersecond-member");
   const identity = dataIdentity(bytes);

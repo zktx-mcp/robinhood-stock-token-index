@@ -379,6 +379,11 @@ export class GitHubReleaseStore {
     if (response.status === 408 || response.status >= 500 && response.status <= 599) {
       return new GitHubStorageError(operation, "transient_http", { retryable: true });
     }
+    // The release asset host has answered a freshly signed object URL with the undocumented status 618.
+    // Statuses above 599 have no standard meaning; a new attempt starts again with a new redirect.
+    if (response.status >= 600 && (operation === "download_public" || operation === "download_asset")) {
+      return new GitHubStorageError(operation, "transient_http", { retryable: true });
+    }
     if (response.status === 413) return new GitHubStorageError(operation, "storage_limit");
     return new GitHubStorageError(operation, "request_rejected");
   }
