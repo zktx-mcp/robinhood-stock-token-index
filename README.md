@@ -20,6 +20,10 @@ GitHub Releases are development and test storage, so availability is not
 guaranteed. Public `read` and `verify` commands do not require `GITHUB_TOKEN`.
 Node.js 22 or later is required.
 
+Read `currentUntil` from the selected root in the [public catalog](https://github.com/zktx-mcp/robinhood-token-index/releases/tag/market-data-catalog)
+before using the archive for recent data. On 2026-12-02, the public archive was
+still catching up and its selected coverage ended in September 2026.
+
 Install the pinned dependencies without lifecycle scripts:
 
 ```bash
@@ -155,10 +159,13 @@ GitHub repository or Directory root. The repository Actions workflow enforces
 this for automated GitHub writes through its non-cancelling concurrency queue;
 direct CLI callers must preserve the same storage-surface serialization.
 
-The GitHub Actions workflow schedules shared `collect` every 15 minutes. Its
-exact UTC minute offsets are defined in
-[`.github/workflows/usdg-market-data.yml`](.github/workflows/usdg-market-data.yml). Scheduled runs
-never invoke `repair`.
+The GitHub Actions workflow supports manual shared `collect` and `repair` and
+defines native `collect` triggers in
+[`.github/workflows/usdg-market-data.yml`](.github/workflows/usdg-market-data.yml).
+In the Cloudflare Worker trial, the Worker checks every 15 minutes and requests
+`collect` through the workflow's manual entry point when no scheduled or
+manually dispatched run is active. Data freshness is measured from the selected
+root's `currentUntil`.
 
 The fixed primary RPC is the `primaryRpcUrl` setting in
 [`collector/index-settings.mjs`](collector/index-settings.mjs). RPC requests
