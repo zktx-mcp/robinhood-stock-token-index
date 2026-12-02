@@ -6,20 +6,27 @@ import { isCanonicalAddress, isCanonicalBytes32 } from "./collector/hex-data.mjs
 import { requireIndexProfile } from "./collector/index-profile.mjs";
 import { indexProfile } from "./collector/index-settings.mjs";
 import { maximumMarketDataAssetBytes } from "./collector/market-data-assets.mjs";
-import { loadMarketDataConfiguration } from "./collector/market-data-configuration.mjs";
+import { loadMarketDataConfiguration, MarketDataConfigurationError } from "./collector/market-data-configuration.mjs";
 import {
   runMarketDataCollectOperation,
   runMarketDataRepairOperation,
 } from "./collector/market-data-operation.mjs";
 import { createMarketDataReader } from "./collector/market-data-reader.mjs";
+import { PendingPublicationMismatchError } from "./collector/market-data-publication.mjs";
 import { verifyMarketDataRecording } from "./collector/market-data-verifier.mjs";
 import { RpcClient } from "./collector/rpc-client.mjs";
 import {
+  describeRpcError,
   marketDataRpcLimits,
   maximumRpcEndpointCount,
+  primaryRpcEnvironmentName,
+  rpcFallbackEnvironmentNames,
   validateRpcUrl,
 } from "./collector/rpc-endpoint.mjs";
+import { SharedCollectionCapacityError, SharedCollectionUnavailableError } from "./collector/shared-collection.mjs";
+import { SharedCollectionPlanError } from "./collector/shared-collection-plan.mjs";
 import { createStore } from "./storage/create-store.mjs";
+import { describeGitHubStorageError } from "./storage/github-release-store.mjs";
 import { diagnosticCounters, diagnosticError, emitDiagnostic, setDiagnosticSink } from "./collector/diagnostics.mjs";
 
 const operations = new Set(["collect", "read", "repair", "verify"]);
@@ -27,12 +34,10 @@ const flags = new Set([
   "--base", "--from-block", "--from-timestamp", "--month", "--pool-id",
   "--repository", "--resolution", "--root", "--store", "--until-block", "--until-timestamp",
 ]);
-const rpcFallbackEnvironmentNames = Object.freeze([
-  "INDEX_RPC_FALLBACK_URL_0",
-  "INDEX_RPC_FALLBACK_URL_1",
-]);
 const rpcEndpointSourceNames = Object.freeze(["primary", ...rpcFallbackEnvironmentNames]);
 if (rpcEndpointSourceNames.length !== maximumRpcEndpointCount) throw new Error("RPC endpoint inputs are inconsistent.");
+
+class CommandInputError extends Error {}
 
 export function rpcEndpointSourceName(index) {
   if (!Number.isSafeInteger(index) || index < 0 || index >= rpcEndpointSourceNames.length) {
@@ -43,20 +48,20 @@ export function rpcEndpointSourceName(index) {
 
 export function selectRpcUrls(environment, profile = indexProfile) {
   requireIndexProfile(profile);
-  if (environment === null || typeof environment !== "object" || Array.isArray(environment)) throw new Error("RPC environment is invalid.");
+  if (environment === null || typeof environment !== "object" || Array.isArray(environment)) throw new CommandInputError("RPC environment is invalid.");
   const allowed = new Set(rpcFallbackEnvironmentNames);
-  if (profile.allowPrimaryRpcOverride) allowed.add("INDEX_RPC_URL");
+  if (profile.allowPrimaryRpcOverride) allowed.add(primaryRpcEnvironmentName);
   for (const [name, value] of Object.entries(environment)) {
     if (name.startsWith("INDEX_RPC_") && value !== undefined && value !== "" && !allowed.has(name)) {
-      throw new Error("RPC environment contains an unsupported setting.");
+      throw new CommandInputError("RPC environment contains an unsupported setting.");
     }
   }
-  const configuredPrimary = environment.INDEX_RPC_URL;
+  const configuredPrimary = environment[primaryRpcEnvironmentName];
   const primary = profile.allowPrimaryRpcOverride && configuredPrimary !== undefined && configuredPrimary !== ""
-    ? validateRpcUrl(configuredPrimary, "INDEX_RPC_URL")
+    ? validateRpcUrl(configuredPrimary, primaryRpcEnvironmentName)
     : profile.primaryRpcUrl;
   if (primary === null) {
-    throw new Error("INDEX_RPC_URL is required for Ethereum collection.");
+    throw new CommandInputError("INDEX_RPC_URL is required for Ethereum collection.");
   }
   const values = [primary];
   let missing = false;
@@ -66,21 +71,22 @@ export function selectRpcUrls(environment, profile = indexProfile) {
       missing = true;
       continue;
     }
-    if (missing) throw new Error("RPC fallback endpoint positions must be contiguous.");
+    if (missing) throw new CommandInputError("RPC fallback endpoint positions must be contiguous.");
     values.push(validateRpcUrl(value, name));
   }
-  if (new Set(values).size !== values.length) throw new Error("RPC endpoint URLs must be unique.");
+  if (new Set(values).size !== values.length) throw new CommandInputError("RPC endpoint URLs must be unique.");
   return Object.freeze(values);
 }
 
 function optionValues(rest) {
-  if (rest.length % 2 !== 0) throw new Error("Every command option requires one value.");
+  if (rest.length % 2 !== 0) throw new CommandInputError("Every command option requires one value.");
   const values = {};
   for (let index = 0; index < rest.length; index += 2) {
     const flag = rest[index];
     const value = rest[index + 1];
-    if (!flags.has(flag) || typeof value !== "string" || value.length === 0 || Object.hasOwn(values, flag)) {
-      throw new Error(`Invalid command option: ${flag}`);
+    if (!flags.has(flag)) throw new CommandInputError("Invalid command option.");
+    if (typeof value !== "string" || value.length === 0 || Object.hasOwn(values, flag)) {
+      throw new CommandInputError(`Invalid command option: ${flag}`);
     }
     values[flag] = value;
   }
@@ -93,27 +99,27 @@ function selectedOptions(values, names) {
 
 export function parseArguments(argv) {
   const [operation, ...rest] = argv;
-  if (!operations.has(operation)) throw new Error("Operation must be collect, read, repair, or verify.");
+  if (!operations.has(operation)) throw new CommandInputError("Operation must be collect, read, repair, or verify.");
   const values = optionValues(rest);
   const store = values["--store"];
-  if (store !== "directory" && store !== "github") throw new Error("--store must be directory or github.");
-  if (store === "directory" && values["--root"] === undefined) throw new Error("Directory storage requires --root.");
-  if (store === "github" && values["--repository"] === undefined) throw new Error("GitHub storage requires --repository.");
+  if (store !== "directory" && store !== "github") throw new CommandInputError("--store must be directory or github.");
+  if (store === "directory" && values["--root"] === undefined) throw new CommandInputError("Directory storage requires --root.");
+  if (store === "github" && values["--repository"] === undefined) throw new CommandInputError("GitHub storage requires --repository.");
   if (store === "directory" && values["--repository"] !== undefined || store === "github" && values["--root"] !== undefined) {
-    throw new Error("Storage options cannot cross adapter boundaries.");
+    throw new CommandInputError("Storage options cannot cross adapter boundaries.");
   }
   const readNames = ["--base", "--month", "--resolution"];
   const repairNames = ["--base", "--from-block", "--from-timestamp", "--pool-id", "--until-block", "--until-timestamp"];
   const dataNames = [...new Set([...readNames, ...repairNames])];
   if (operation === "read" && selectedOptions(values, readNames).length !== readNames.length) {
-    throw new Error("Read requires --base, --month, and --resolution.");
+    throw new CommandInputError("Read requires --base, --month, and --resolution.");
   }
   if (operation === "repair" && selectedOptions(values, repairNames).length !== repairNames.length) {
-    throw new Error("Repair requires one exact base currency, PoolId, block range, and time range.");
+    throw new CommandInputError("Repair requires one exact base currency, PoolId, block range, and time range.");
   }
   const allowedDataNames = operation === "read" ? new Set(readNames) : operation === "repair" ? new Set(repairNames) : new Set();
   if (dataNames.some((name) => values[name] !== undefined && !allowedDataNames.has(name))) {
-    throw new Error("Operation contains an unrelated market-data selection.");
+    throw new CommandInputError("Operation contains an unrelated market-data selection.");
   }
   return Object.freeze({
     baseCurrencyAddress: values["--base"],
@@ -132,13 +138,15 @@ export function parseArguments(argv) {
 }
 
 function createRpcClients(environment, profile, signal) {
-  return selectRpcUrls(environment, profile).map((url) => new RpcClient({ ...marketDataRpcLimits, signal, url }));
+  return selectRpcUrls(environment, profile).map((url, endpointIndex) => (
+    new RpcClient({ ...marketDataRpcLimits, endpointIndex, signal, url })
+  ));
 }
 
 function createCommandStore(options, environment, profile, signal) {
   const mutates = options.operation === "collect" || options.operation === "repair";
   if (options.store === "github" && mutates && (typeof environment.GITHUB_TOKEN !== "string" || environment.GITHUB_TOKEN.length === 0)) {
-    throw new Error("GITHUB_TOKEN is required for GitHub storage mutation.");
+    throw new CommandInputError("GITHUB_TOKEN is required for GitHub storage mutation.");
   }
   return createStore({
     kind: options.store,
@@ -165,7 +173,7 @@ function endpointFailureLine(failure, environment) {
 
 function repairInput(options) {
   if (!isCanonicalAddress(options.baseCurrencyAddress) || !isCanonicalBytes32(options.poolId)) {
-    throw new Error("Repair base currency or PoolId is invalid.");
+    throw new CommandInputError("Repair base currency or PoolId is invalid.");
   }
   return Object.freeze({
     baseCurrencyAddress: options.baseCurrencyAddress,
@@ -190,7 +198,7 @@ export async function runCommand(options, admittedConfiguration, {
   if (options.operation === "verify") return verifyMarketDataRecording({ admittedConfiguration, store });
   if (options.operation === "read") {
     if (!admittedConfiguration.configuration.bases.some((base) => base.baseCurrencyAddress === options.baseCurrencyAddress)) {
-      throw new Error("Read base currency is absent from configuration.");
+      throw new CommandInputError("Read base currency is absent from configuration.");
     }
     return createMarketDataReader({
       configuration: admittedConfiguration.configuration,
@@ -232,28 +240,54 @@ export async function main(argv, {
   return envelope;
 }
 
-// Stack frames name the failing code path. Only frame lines are kept; file paths are the checkout's own sources.
+const commandErrorTypes = [
+  MarketDataConfigurationError,
+  PendingPublicationMismatchError,
+  SharedCollectionCapacityError,
+  SharedCollectionPlanError,
+  SharedCollectionUnavailableError,
+];
+
+function describeCommandError(error) {
+  if (error instanceof CommandInputError) return { name: "Error", message: error.message };
+  const type = commandErrorTypes.find((candidate) => error instanceof candidate);
+  if (type !== undefined) return { name: type.name, message: error.message, reason: error.reason };
+  return describeRpcError(error) ?? describeGitHubStorageError(error);
+}
+
+const checkoutUrl = new URL("./", import.meta.url).href;
+
 function stackFrames(error) {
-  return typeof error?.stack === "string"
-    ? error.stack.split("\n").filter((line) => line.trimStart().startsWith("at ")).slice(0, 20)
-      .map((line) => line.trim().replaceAll(`file://${process.cwd()}/`, ""))
-    : [];
+  try {
+    const { stack } = error ?? {};
+    if (typeof stack !== "string") return [];
+    return stack.split("\n").flatMap((line) => {
+      const location = /^\s+at (?:.* \()?((?:file:\/\/)[^\s)]+)\)?$/u.exec(line)?.[1];
+      if (location === undefined || !location.startsWith(checkoutUrl)) return [];
+      const relative = location.slice(checkoutUrl.length);
+      return /^(?:cli\.mjs|(?:collector|storage)\/[a-z0-9-]+\.mjs):[0-9]+:[0-9]+$/iu.test(relative) ? [relative] : [];
+    }).slice(0, 20);
+  } catch {
+    return [];
+  }
 }
 
 async function runCli() {
   const controller = new AbortController();
-  const abort = () => controller.abort(new Error("Operation cancelled."));
+  const abort = () => controller.abort(new CommandInputError("Operation cancelled."));
   const started = Date.now();
-  setDiagnosticSink((line) => process.stderr.write(line));
-  emitDiagnostic("command_started", { operation: process.argv[2] ?? null });
+  const argv = process.argv.slice(2);
+  setDiagnosticSink((line) => process.stderr.write(line), describeCommandError);
+  emitDiagnostic("command_started", { operation: operations.has(argv[0]) ? argv[0] : null });
   process.once("SIGINT", abort);
   process.once("SIGTERM", abort);
   try {
-    await main(process.argv.slice(2), { signal: controller.signal });
+    await main(argv, { signal: controller.signal });
   } catch (error) {
-    emitDiagnostic("command_failed", { error: diagnosticError(error), stack: stackFrames(error) });
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    const diagnostic = diagnosticError(error);
+    emitDiagnostic("command_failed", { error: diagnostic, stack: stackFrames(error) });
     process.exitCode = 1;
+    process.stderr.write(`${diagnostic.message}\n`);
   } finally {
     emitDiagnostic("command_finished", { counters: diagnosticCounters(), durationMilliseconds: Date.now() - started, exitCode: process.exitCode ?? 0 });
     process.removeListener("SIGINT", abort);

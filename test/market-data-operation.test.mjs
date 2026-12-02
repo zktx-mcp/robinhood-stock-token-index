@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { main } from "../cli.mjs";
 import { decodeArtifact } from "../collector/canonical.mjs";
+import { setDiagnosticSink } from "../collector/diagnostics.mjs";
 import { runMarketDataCollectOperation, runMarketDataRepairOperation } from "../collector/market-data-operation.mjs";
 import { PendingPublicationMismatchError, recoverMarketDataPublication } from "../collector/market-data-publication.mjs";
 import { nativeEthAddress } from "../collector/market-data-configuration.mjs";
@@ -49,6 +50,259 @@ async function operationFixture(t) {
   });
   return { admittedConfiguration, configuration, store, makeReader, makeRpc, swap };
 }
+
+function httpRpc(upstream, respondToLogs, { rejectHeaderBatch, ...options } = {}) {
+  const quantity = (number) => `0x${BigInt(number).toString(16)}`;
+  let elapsed = 0n;
+  async function answer({ id, method, params }) {
+    const envelope = { jsonrpc: "2.0", id };
+    if (method === "eth_chainId") {
+      return { ...envelope, result: quantity(upstream.configuration.numericChainId) };
+    }
+    assert.equal(method, "eth_getBlockByNumber");
+    const block = await upstream.getBlock(params[0] === "finalized" ? "finalized" : BigInt(params[0]));
+    return { ...envelope, result: {
+      number: quantity(block.number), hash: block.hash, timestamp: quantity(Math.max(0, block.timestampSeconds)),
+    } };
+  }
+  return new RpcClient({
+    ...marketDataRpcLimits,
+    ...options,
+    url: "https://rpc.example",
+    elapsedNowImplementation: () => elapsed,
+    sleepImplementation: async (milliseconds) => { elapsed += BigInt(milliseconds) * 1_000_000n; },
+    fetchImplementation: async (_url, { body }) => {
+      const request = JSON.parse(body);
+      if (Array.isArray(request)) {
+        return rejectHeaderBatch?.(request) ?? Response.json(await Promise.all(request.map(answer)));
+      }
+      if (request.method !== "eth_getLogs") return Response.json(await answer(request));
+      const [filter] = request.params;
+      const logRequest = {
+        address: filter.address,
+        fromBlock: BigInt(filter.fromBlock),
+        toBlock: BigInt(filter.toBlock),
+        swapTopic: filter.topics[0],
+        poolIds: filter.topics[1],
+      };
+      const logs = await upstream.getLogs(logRequest);
+      return respondToLogs({ jsonrpc: "2.0", id: request.id }, logs, logRequest);
+    },
+  });
+}
+
+function logCountLimitedResponse(envelope, logs, limit) {
+  if (logs.length <= limit) return Response.json({ ...envelope, result: logs });
+  return Response.json({ ...envelope, error: {
+    code: -32000, message: `logs matched by query exceeds limit of ${limit}`,
+  } });
+}
+
+test("publication is identical after splitting a server log count or decoded response limit", async (t) => {
+  const maximumResponseBytes = 4096;
+  let reference;
+  for (const mode of ["undivided", "decoded bytes", "server log count"]) {
+    await t.test(mode, async (t) => {
+      const { admittedConfiguration, configuration, store, makeReader, makeRpc, swap } = await operationFixture(t);
+      await runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [makeRpc(30)], store });
+      const [first, second] = configuration.bases;
+      const logs = [
+        swap(first),
+        swap(first, { blockNumber: originBlock + 37n, quoteAmountRaw: 2_000_000n }),
+        swap(second, { blockNumber: originBlock + 44n }),
+      ];
+      const upstream = makeRpc(45, { logs });
+      const rpc = httpRpc(upstream, (envelope, results) => {
+        if (mode === "server log count") return logCountLimitedResponse(envelope, results, 2);
+        if (mode === "decoded bytes" && results.length === logs.length) {
+          return new Response(JSON.stringify({ ...envelope, result: results }).padEnd(maximumResponseBytes + 1, " "));
+        }
+        return Response.json({ ...envelope, result: results });
+      }, { maximumResponseBytes });
+      const result = await runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [rpc], store });
+      assert.equal(result.phases[0].phase, "current");
+      assert.equal(result.phases[0].status, "published");
+      const whole = { fromBlock: originBlock + 30n, toBlock: originBlock + 44n, poolIds: configuration.poolIds };
+      const currentRequests = upstream.logRequests.filter(({ fromBlock }) => fromBlock >= whole.fromBlock);
+      const expected = mode === "undivided" ? [whole] : [
+        whole,
+        { ...whole, toBlock: originBlock + 36n },
+        { ...whole, fromBlock: originBlock + 37n },
+      ];
+      assert.deepEqual(currentRequests, expected);
+      const reader = makeReader();
+      const selected = await reader.selection();
+      assert.equal(selected.root.currentUntil.timestamp, "2026-08-27T00:45:00.000Z");
+      const reads = await Promise.all([first, second].flatMap(({ baseCurrencyAddress }) => (
+        ["1m", "15m"].map((resolution) => reader.readResolution({ baseCurrencyAddress, month: "2026-08", resolution }))
+      )));
+      assert.ok(reads.every(({ status, files }) => status === "read" && files.some(({ value }) => value.candles.length > 0)));
+      const output = { root: selected.identity, reads };
+      if (mode === "undivided") reference = output;
+      else assert.deepEqual(output, reference);
+    });
+  }
+});
+
+test("a server log limit after an admitted child restarts the phase only on eligible fallback", async (t) => {
+  for (const mode of ["healthy fallback", "no fallback", "malformed child", "terminal byte limit"]) {
+    await t.test(mode, async (t) => {
+      const { admittedConfiguration, configuration, store, makeReader, makeRpc, swap } = await operationFixture(t);
+      await runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [makeRpc(30)], store });
+      const previous = (await makeReader().selectedRoot()).identity;
+      const [base] = configuration.bases;
+      const laterBlock = originBlock + 39n;
+      const logs = [
+        swap(base),
+        swap(base, { blockNumber: laterBlock }),
+        swap(base, { blockNumber: laterBlock, logIndex: 1 }),
+      ];
+      const upstream = makeRpc(45, { logs });
+      const maximumResponseBytes = 4096;
+      const rpc = httpRpc(upstream, (envelope, results, request) => {
+        if (request.fromBlock === originBlock + 37n && mode === "malformed child") {
+          return Response.json({ ...envelope, result: [{}] });
+        }
+        if (mode === "terminal byte limit" && request.fromBlock === laterBlock
+          && request.toBlock === laterBlock && request.poolIds.length === 1 && results.length === 2) {
+          return new Response(JSON.stringify({ ...envelope, result: results }).padEnd(maximumResponseBytes + 1, " "));
+        }
+        return logCountLimitedResponse(envelope, results, 1);
+      }, { maximumResponseBytes });
+      const fallback = makeRpc(45, { logs: [swap(base, { blockNumber: laterBlock, quoteAmountRaw: 4_000_000n })] });
+      const rpcClients = mode === "no fallback" ? [rpc] : [rpc, fallback];
+      const failures = [];
+      const events = [];
+      setDiagnosticSink((line) => events.push(JSON.parse(line.slice("market_data_diagnostic ".length))));
+      t.after(() => setDiagnosticSink(null));
+      const collect = () => runMarketDataCollectOperation({
+        admittedConfiguration, rpcClients, store, onEndpointFailure: (failure) => failures.push(failure),
+      });
+      const parent = { fromBlock: originBlock + 30n, toBlock: originBlock + 44n, poolIds: configuration.poolIds };
+      if (mode === "healthy fallback") {
+        const result = await collect();
+        assert.equal(result.phases[0].selectedEndpointIndex, 1);
+        assert.equal(result.phases[0].status, "published");
+        assert.deepEqual(fallback.logRequests[0], parent);
+        const read = await makeReader().readResolution({
+          baseCurrencyAddress: base.baseCurrencyAddress, month: "2026-08", resolution: "1m",
+        });
+        const candles = read.files.flatMap(({ value }) => value.candles);
+        assert.equal(candles.length, 1);
+        assert.equal(candles[0].intervalStart, "2026-08-27T00:39:00.000Z");
+        assert.deepEqual(candles[0].open, { numerator: "4", denominator: "1" });
+      } else {
+        fallback.verifyChain = async () => assert.fail("Collection cannot fall back for this failure.");
+        store.writeMarketDataAsset = async () => assert.fail("The failed phase cannot write.");
+        store.removeMarketDataAsset = async () => assert.fail("The failed phase cannot remove assets.");
+        const expected = {
+          "no fallback": "all_endpoints_unavailable",
+          "malformed child": "response_result_invalid",
+          "terminal byte limit": "capacity_exceeded",
+        };
+        await assert.rejects(collect, { reason: expected[mode] });
+        assert.deepEqual((await makeReader().selectedRoot()).identity, previous);
+        assert.equal((await store.readMarketDataPublication()).status, "absent");
+      }
+      const currentRequests = upstream.logRequests.filter(({ fromBlock }) => fromBlock >= parent.fromBlock);
+      assert.deepEqual(currentRequests.slice(0, 3), [
+        parent,
+        { ...parent, toBlock: originBlock + 36n },
+        { ...parent, fromBlock: originBlock + 37n },
+      ]);
+      if (mode !== "malformed child") {
+        assert.deepEqual(currentRequests.at(-1), {
+          fromBlock: laterBlock, toBlock: laterBlock, poolIds: [base.poolId],
+        });
+      }
+      assert.deepEqual(failures.map(({ endpointIndex, reason }) => ({ endpointIndex, reason })), (
+        mode === "healthy fallback" || mode === "no fallback"
+          ? [{ endpointIndex: 0, reason: "log_result_limit_exceeded" }]
+          : []
+      ));
+      assert.deepEqual(events.filter(({ event }) => event === "rpc_fallback_started"), mode === "healthy fallback" ? [
+        { event: "rpc_fallback_started", stage: "collection", phase: "current", endpointIndex: 1 },
+      ] : []);
+    });
+  }
+});
+
+test("header throttling after a verified log child requires a complete new endpoint attempt before publication", async (t) => {
+  for (const withFallback of [false, true]) {
+    await t.test(withFallback ? "healthy fallback" : "only throttled endpoint", async (t) => {
+      const { admittedConfiguration, configuration, store, makeReader, makeRpc, swap } = await operationFixture(t);
+      const blockTiming = { secondsPerBlock: 3 };
+      await runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [makeRpc(600, blockTiming)], store });
+      const previous = (await makeReader().selectedRoot()).identity;
+      const [base] = configuration.bases;
+      const fromBlock = originBlock + 600n;
+      const firstChild = Array.from({ length: 120 }, (_, offset) => fromBlock + 2n + BigInt(offset));
+      const secondChild = Array.from({ length: 121 }, (_, offset) => fromBlock + 145n + BigInt(offset));
+      const swaps = [...firstChild, ...secondChild].map((blockNumber) => swap(base, { blockNumber }));
+      const primaryLogs = [swap(base, { blockNumber: firstChild[0], quoteAmountRaw: 2_000_000n }), ...swaps.slice(1)];
+      const primary = makeRpc(900, { ...blockTiming, logs: primaryLogs });
+      const fallback = makeRpc(900, { ...blockTiming, logs: swaps });
+      let limitedBatches = 0;
+      const primaryClient = httpRpc(primary, (envelope, logs) => logCountLimitedResponse(envelope, logs, 150), {
+        rejectHeaderBatch: (requests) => {
+          if (BigInt(requests[0].params[0]) < fromBlock + 140n) return undefined;
+          limitedBatches += 1;
+          return new Response(null, { status: 429 });
+        },
+      });
+      const collect = (rpcClients) => runMarketDataCollectOperation({ admittedConfiguration, rpcClients, store });
+
+      if (withFallback) {
+        const { phases } = await collect([primaryClient, fallback]);
+        assert.equal(phases[0].selectedEndpointIndex, 1);
+        assert.equal(phases[0].status, "published");
+        assert.deepEqual(fallback.logRequests[0], {
+          fromBlock, toBlock: originBlock + 899n, poolIds: configuration.poolIds,
+        });
+        const read = await makeReader().readResolution({
+          baseCurrencyAddress: base.baseCurrencyAddress, month: "2026-08", resolution: "1m",
+        });
+        const candles = read.files.flatMap(({ value }) => value.candles);
+        assert.equal(candles.reduce((sum, candle) => sum + candle.tradeCount, 0), swaps.length);
+        assert.ok(candles.every(({ high }) => high.numerator === "1" && high.denominator === "1"));
+      } else {
+        await assert.rejects(collect([primaryClient]), (error) => (
+          error.reason === "all_endpoints_unavailable"
+          && error.failures.some(({ rpcMethod, httpStatus }) => rpcMethod === "eth_getBlockByNumber" && httpStatus === 429)
+        ));
+        assert.deepEqual((await makeReader().selectedRoot()).identity, previous);
+      }
+      assert.equal(limitedBatches, 6);
+      assert.equal((await store.readMarketDataPublication()).status, "absent");
+    });
+  }
+});
+
+test("a terminal history log limit preserves the current phase selected by the same command", async (t) => {
+  const { admittedConfiguration, configuration, store, makeReader, makeRpc, swap } = await operationFixture(t);
+  await runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [makeRpc(30)], store });
+  const previous = await makeReader().selectedRoot();
+  const [base] = configuration.bases;
+  const historyBlock = originBlock - 1n;
+  const logs = [swap(base), swap(base, { blockNumber: historyBlock }), swap(base, { blockNumber: historyBlock, logIndex: 1 })];
+  let selectedBeforeHistory;
+  const rpc = httpRpc(makeRpc(45, { logs }), async (envelope, results, request) => {
+    if (request.toBlock <= historyBlock) selectedBeforeHistory ??= await makeReader().selectedRoot();
+    return logCountLimitedResponse(envelope, results, 1);
+  });
+  await assert.rejects(runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [rpc], store }), (error) => {
+    assert.equal(error.reason, "all_endpoints_unavailable");
+    assert.deepEqual(error.failures.map(({ reason, rpcMethod }) => ({ reason, rpcMethod })), [
+      { reason: "log_result_limit_exceeded", rpcMethod: "eth_getLogs" },
+    ]);
+    return true;
+  });
+  const selected = await makeReader().selectedRoot();
+  assert.deepEqual(selected.identity, selectedBeforeHistory?.identity);
+  assert.equal(selected.root.publicationSequence, previous.root.publicationSequence + 1);
+  assert.equal(selected.root.currentUntil.timestamp, "2026-08-27T00:45:00.000Z");
+  assert.equal((await store.readMarketDataPublication()).status, "absent");
+});
 
 test("the writer rejects contradictory block positions before publication, including across PoolId pages", async (t) => {
   for (const { maximumPoolIds, logIndexes, zeroDelta } of [
@@ -357,24 +611,43 @@ test("the writer admits multi-trade candles only when amounts and OHLC can descr
 });
 
 test("a GitHub wait beyond the budget leaves the previous root and pending record intact", async (t) => {
-  for (const status of [429, 503]) {
-    await t.test(String(status), async (t) => {
+  for (const { name, status, retryAfter, rollback } of [
+    { name: "429", status: 429, retryAfter: "120" },
+    { name: "503", status: 503, retryAfter: "120" },
+    { name: "503 with UTC rollback after waiting", status: 503, retryAfter: new Date(60_000).toUTCString(), rollback: true },
+  ]) {
+    await t.test(name, async (t) => {
       const { admittedConfiguration, store, makeReader, makeRpc } = await operationFixture(t);
       await runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [makeRpc(30)], store });
       const previous = (await makeReader().selectedRoot()).identity;
       const requests = [];
+      let elapsed = 0;
+      let utcOffset = 0;
+      let corrected = false;
       const github = new GitHubReleaseStore({
         repository: "owner/index",
         token: "test-token",
         userAgent: "robinhood-token-index",
         maximumArtifactBytes: maximumBytes,
+        elapsedNowImplementation: () => BigInt(elapsed) * 1_000_000n,
+        utcNowImplementation: () => {
+          const now = elapsed + utcOffset;
+          if (rollback && !corrected && now === 60_000) {
+            corrected = true;
+            queueMicrotask(() => { utcOffset -= 1_000; });
+          }
+          return now;
+        },
         fetchImplementation: async (_url, { method }) => {
           requests.push(method);
           return method === "POST"
-            ? new Response(null, { status, headers: { "retry-after": "120" } })
+            ? new Response(null, { status, headers: { "retry-after": retryAfter } })
             : new Response(null, { status: 404 });
         },
-        waitImplementation: async () => assert.fail("A 120 second wait exceeds the existing budget."),
+        waitImplementation: async (milliseconds) => {
+          assert.equal(rollback, true, "A 120 second wait exceeds the existing budget.");
+          elapsed += milliseconds;
+        },
       });
       const writeLocal = store.writeMarketDataAsset.bind(store);
       let recordBytes;
@@ -386,6 +659,7 @@ test("a GitHub wait beyond the budget leaves the previous root and pending recor
       const outcome = await runMarketDataCollectOperation({
         admittedConfiguration, rpcClients: [makeRpc(45)], store,
       }).then(() => null, (error) => error);
+      if (rollback) assert.equal(corrected, true);
       assert.deepEqual(requests, ["GET", "POST"]);
       assert.equal(outcome?.reason, status === 429 ? "rate_limited" : "transient_http");
       assert.deepEqual((await makeReader().selectedRoot()).identity, previous);
@@ -652,9 +926,13 @@ test("collection and repair skip a throttled RPC throughout one operation", asyn
   }
 });
 
-async function interruptRepair(t, { afterSelection = false } = {}) {
+async function interruptRepair(t, { afterSelection = false, includeLaterSwap = false } = {}) {
   const fixture = await repairFixture(t);
   const { input, changed, makeReader, makeRpc, store, previous } = fixture;
+  const repairLogs = [changed];
+  if (includeLaterSwap) {
+    repairLogs.push(fixture.swap(fixture.configuration.bases[0], { blockNumber: originBlock + 37n }));
+  }
   const write = store.writeMarketDataAsset.bind(store);
   store.writeMarketDataAsset = async (identity, bytes) => {
     if (!identity.assetName.startsWith("root-s")) return write(identity, bytes);
@@ -663,7 +941,7 @@ async function interruptRepair(t, { afterSelection = false } = {}) {
   };
   try {
     await assert.rejects(runMarketDataRepairOperation({
-      ...input, rpcClients: [makeRpc(45, { logs: [changed] })],
+      ...input, rpcClients: [makeRpc(45, { logs: repairLogs })],
     }), /Interrupted at the root upload/);
   } finally {
     store.writeMarketDataAsset = write;
@@ -673,7 +951,7 @@ async function interruptRepair(t, { afterSelection = false } = {}) {
   const { value: record } = decodeArtifact(pending.bytes, maximumBytes);
   assert.equal(record.phase, "repair");
   assert.deepEqual((await makeReader().selectedRoot()).identity, afterSelection ? record.nextRoot : previous.identity);
-  return { ...fixture, pending, record };
+  return { ...fixture, pending, record, repairLogs };
 }
 
 function differentRepairRange(repair) {
@@ -702,6 +980,30 @@ test("the same manual repair resumes at the original finalized block and publish
     toBlock: BigInt(input.repair.untilBlock) - 1n,
     poolIds: [input.repair.poolId],
   }]);
+  const selected = await makeReader().selection();
+  assert.deepEqual(selected.identity, record.nextRoot);
+  assert.deepEqual(selected.projection, previous.projection);
+  assert.equal((await store.readMarketDataPublication()).status, "absent");
+});
+
+test("manual repair replays the same publication when the RPC requires splitting on restart", async (t) => {
+  const { input, repairLogs, makeReader, makeRpc, pending, previous, record, store } = await interruptRepair(t, {
+    includeLaterSwap: true,
+  });
+  const upstream = makeRpc(55, { logs: repairLogs });
+  const rpc = httpRpc(upstream, async (envelope, logs) => {
+    assert.deepEqual(await store.readMarketDataPublication(), pending);
+    return logCountLimitedResponse(envelope, logs, 1);
+  });
+  const result = await runMarketDataRepairOperation({ ...input, rpcClients: [rpc] });
+  assert.equal(result.recovery.status, "replay_required");
+  assert.deepEqual(result.phases[0].finalizedBlock, record.finalizedBlock);
+  const whole = { fromBlock: originBlock + 30n, toBlock: originBlock + 44n, poolIds: [input.repair.poolId] };
+  assert.deepEqual(upstream.logRequests, [
+    whole,
+    { ...whole, toBlock: originBlock + 36n },
+    { ...whole, fromBlock: originBlock + 37n },
+  ]);
   const selected = await makeReader().selection();
   assert.deepEqual(selected.identity, record.nextRoot);
   assert.deepEqual(selected.projection, previous.projection);

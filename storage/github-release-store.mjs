@@ -50,6 +50,10 @@ const githubOperations = new Set([
   "upload_asset",
 ]);
 
+function githubStorageErrorMessage(operation, reason, invalidResponseDetail) {
+  return `GitHub storage ${operation} failed: ${reason}${invalidResponseDetail === undefined ? "" : ` detail=${invalidResponseDetail}`}.`;
+}
+
 export class GitHubStorageError extends Error {
   constructor(operation, reason, { invalidResponseDetail, retryable = false, retryDeadline } = {}) {
     if (!githubOperations.has(operation) || !githubFailureReasons.has(reason)) {
@@ -60,7 +64,7 @@ export class GitHubStorageError extends Error {
       invalidResponseDetail !== undefined
       && (reason !== "invalid_response" || !githubInvalidResponseDetails.has(invalidResponseDetail))
     ) throw new Error("GitHub storage response detail is invalid.");
-    super(`GitHub storage ${operation} failed: ${reason}${invalidResponseDetail === undefined ? "" : ` detail=${invalidResponseDetail}`}.`);
+    super(githubStorageErrorMessage(operation, reason, invalidResponseDetail));
     this.name = "GitHubStorageError";
     this.operation = operation;
     this.reason = reason;
@@ -68,6 +72,31 @@ export class GitHubStorageError extends Error {
     this.retryable = retryable;
     this.retryDeadline = retryDeadline;
   }
+}
+
+class GitHubRepositoryConfigurationError extends Error {
+  constructor() {
+    super("GitHub repository identity is invalid.");
+    this.name = "GitHubRepositoryConfigurationError";
+  }
+}
+
+export function describeGitHubStorageError(error) {
+  if (error instanceof GitHubRepositoryConfigurationError) {
+    return {
+      name: "GitHubRepositoryConfigurationError", message: error.message, reason: "invalid_repository", setting: "--repository",
+    };
+  }
+  if (!(error instanceof GitHubStorageError)) return undefined;
+  const { operation, reason, invalidResponseDetail, retryable } = error;
+  return {
+    name: "GitHubStorageError",
+    message: githubStorageErrorMessage(operation, reason, invalidResponseDetail),
+    operation,
+    reason,
+    invalidResponseDetail,
+    retryable,
+  };
 }
 
 class GitHubPostReconciliationRequired extends GitHubStorageError {
@@ -216,7 +245,7 @@ export class GitHubReleaseStore {
     userAgent,
     waitImplementation = (milliseconds, waitSignal) => wait(milliseconds, undefined, { signal: waitSignal }),
   }) {
-    if (typeof repository !== "string" || !repositoryPattern.test(repository)) throw new Error("GitHub repository identity is invalid.");
+    if (typeof repository !== "string" || !repositoryPattern.test(repository)) throw new GitHubRepositoryConfigurationError();
     if (token !== undefined && (typeof token !== "string" || token.length === 0)) throw new Error("GitHub token is invalid.");
     if (typeof userAgent !== "string" || !/^[a-z0-9][a-z0-9-]*$/u.test(userAgent)) throw new Error("GitHub user agent is invalid.");
     if (!Number.isSafeInteger(maximumArtifactBytes) || maximumArtifactBytes <= 0) throw new Error("Maximum artifact bytes is invalid.");
@@ -265,16 +294,23 @@ export class GitHubReleaseStore {
     assetWait,
     responseTimeout,
   } = {}) {
-    this.signal?.throwIfAborted();
-    const apiWait = retryBudget === undefined || this.#apiRetry === null ? null
-      : new GitHubStorageError(operation, this.#apiRetry.reason, { retryDeadline: this.#apiRetry.deadline });
-    if (apiWait !== null) await this.#waitForRetry(operation, apiWait, 1, retryBudget);
     const paceMutation = contentRequestMethods.has(method) && this.#minimumMutationInterval > 0n;
-    if (paceMutation) {
-      await this.#paceMutation(operation);
-      if (apiWait !== null) await this.#waitForRetry(operation, apiWait, 1, retryBudget);
+    // Recheck every applicable gate after waiting and hand off without yielding once ready.
+    while (true) {
+      this.signal?.throwIfAborted();
+      const apiRetry = retryBudget === undefined ? null : this.#apiRetry;
+      if (apiRetry !== null && remainingRetryNanoseconds(apiRetry.deadline, this.#elapsedNow, this.#utcNow) > 0n) {
+        const failure = new GitHubStorageError(operation, apiRetry.reason, { retryDeadline: apiRetry.deadline });
+        await this.#waitForRetry(operation, failure, 1, retryBudget);
+      } else if (paceMutation && this.#nextMutationAt > this.#elapsedNow()) {
+        await this.#paceMutation(operation);
+      } else if (assetWait !== undefined
+        && remainingRetryNanoseconds(assetWait.error.retryDeadline, this.#elapsedNow, this.#utcNow) > 0n) {
+        await this.#waitForRetry(operation, assetWait.error, 1, assetWait.budget);
+      } else {
+        break;
+      }
     }
-    if (assetWait !== undefined) await this.#waitForRetry(operation, assetWait.error, 1, assetWait.budget);
     this.signal?.throwIfAborted();
     const availableMilliseconds = responseTimeout === undefined
       ? requestTimeoutMilliseconds
@@ -399,7 +435,7 @@ export class GitHubReleaseStore {
         const willRetry = error instanceof GitHubStorageError && error.retryable && attempt < maximumRequestAttempts;
         emitDiagnostic("github_attempt_failed", {
           attempt,
-          error: diagnosticError(error),
+          error: diagnosticError(error, describeGitHubStorageError),
           hasRetryDeadline: error?.retryDeadline !== undefined,
           operation,
           waitedMilliseconds: Number(budget.waitedNanoseconds / nanosecondsPerMillisecond),
@@ -606,7 +642,9 @@ export class GitHubReleaseStore {
           { boundsFailure: "integrity" },
         );
       } catch (error) {
-        emitDiagnostic("range_body_read_failed", { ...request, error: diagnosticError(error), hops: trace, status: response.status });
+        emitDiagnostic("range_body_read_failed", {
+          ...request, error: diagnosticError(error, describeGitHubStorageError), hops: trace, status: response.status,
+        });
         throw error;
       }
       if (bytes.byteLength !== expectedBytes) {

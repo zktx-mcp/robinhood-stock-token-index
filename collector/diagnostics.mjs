@@ -2,12 +2,19 @@
 // or response bodies: callers pass only the explicit facts listed at each call site.
 // The command line enables the sink; library and test use emits nothing.
 
-let sink = null;
-const counters = new Map();
+import { getSystemErrorMap } from "node:util";
+import { parseRetryAfter } from "./http-retry-after.mjs";
+import { StoredDataIntegrityError } from "../storage/storage-error.mjs";
 
-export function setDiagnosticSink(next) {
+let sink = null;
+let describeCommandError;
+const counters = new Map();
+const systemErrors = getSystemErrorMap();
+
+export function setDiagnosticSink(next, describeError) {
   if (next !== null && typeof next !== "function") throw new TypeError("Diagnostic sink is invalid.");
   sink = next;
+  describeCommandError = next === null ? undefined : describeError;
   counters.clear();
 }
 
@@ -20,9 +27,9 @@ export function emitDiagnostic(event, fields = {}) {
   }
 }
 
-export function countDiagnostic(name) {
+export function countDiagnostic(name, amount = 1) {
   if (sink === null) return;
-  counters.set(name, (counters.get(name) ?? 0) + 1);
+  counters.set(name, (counters.get(name) ?? 0) + amount);
 }
 
 export function diagnosticCounters() {
@@ -38,28 +45,55 @@ export function diagnosticHost(value) {
   }
 }
 
-const reportedHeaders = Object.freeze([
-  "accept-ranges", "age", "cache-control", "content-encoding", "content-length", "content-range", "content-type",
-  "retry-after", "via", "x-cache", "x-github-request-id", "x-ratelimit-limit", "x-ratelimit-remaining",
-  "x-ratelimit-reset", "x-ratelimit-resource", "x-ratelimit-used",
-]);
+const unsignedDecimal = /^[0-9]+$/u;
+const cacheDirective = /(?:no-cache|no-store|private|public|immutable|must-revalidate|(?:s-maxage|max-age)=[0-9]+)/u;
+const headerPatterns = Object.freeze({
+  "accept-ranges": /^(?:bytes|none)$/iu,
+  age: unsignedDecimal,
+  "cache-control": new RegExp(`^${cacheDirective.source}(?:, *${cacheDirective.source})*$`, "iu"),
+  "content-encoding": /^(?:identity|gzip|deflate|br|zstd)$/iu,
+  "content-length": unsignedDecimal,
+  "content-range": /^bytes (?:[0-9]+-[0-9]+|\*)\/(?:[0-9]+|\*)$/iu,
+  "content-type": /^(?:application\/(?:json|octet-stream)|text\/(?:html|plain))(?:; *charset=utf-8)?$/iu,
+  "x-cache": /^(?:HIT|MISS)(?:, *(?:HIT|MISS))*$/iu,
+  "x-github-request-id": /^[0-9a-f]+(?::[0-9a-f]+)+$/iu,
+  "x-ratelimit-limit": unsignedDecimal,
+  "x-ratelimit-remaining": unsignedDecimal,
+  "x-ratelimit-reset": unsignedDecimal,
+  "x-ratelimit-resource": /^core$/u,
+  "x-ratelimit-used": unsignedDecimal,
+});
 
 export function diagnosticHeaders(response) {
   const output = {};
-  for (const name of reportedHeaders) {
-    const value = response?.headers?.get?.(name);
-    if (typeof value === "string") output[name] = value.slice(0, 200);
+  try {
+    const headers = response?.headers;
+    for (const [name, pattern] of Object.entries(headerPatterns)) {
+      const value = headers?.get?.(name);
+      if (typeof value === "string" && value.length <= 200 && pattern.test(value)) output[name] = value;
+    }
+    const retryAfter = headers?.get?.("retry-after");
+    if (typeof retryAfter === "string" && retryAfter.length <= 200 && parseRetryAfter(retryAfter, 0n) !== undefined) {
+      output["retry-after"] = retryAfter;
+    }
+  } catch {
+    // The observation must not replace the response's operation result.
   }
   return output;
 }
 
-// Facts of an error that identify where it came from. Messages of this code base hold no credentials or URLs.
-export function diagnosticError(error) {
-  if (error === null || typeof error !== "object") return { value: String(error).slice(0, 200) };
-  const output = { name: error.name, message: typeof error.message === "string" ? error.message.slice(0, 300) : undefined };
-  for (const key of ["operation", "reason", "invalidResponseDetail", "retryable", "rpcMethod", "rpcCode", "httpStatus", "code"]) {
-    const value = error[key];
-    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") output[key] = value;
+// A caller can describe errors whose types it owns. Unrecognized errors may contain raw input.
+export function diagnosticError(error, describeError) {
+  try {
+    const described = describeError?.(error) ?? describeCommandError?.(error);
+    if (described !== undefined) return described;
+    if (error instanceof StoredDataIntegrityError) return { name: "StoredDataIntegrityError", message: "Stored data failed integrity validation." };
+    const code = error instanceof Error ? systemErrors.get(error.errno)?.[0] : undefined;
+    if (code !== undefined && error.code === code) {
+      return { name: "Error", message: `System operation failed: ${code}.`, code };
+    }
+  } catch {
+    // A diagnostic must also be safe if a thrown value's properties cannot be read.
   }
-  return output;
+  return { name: "Error", message: "Operation failed." };
 }

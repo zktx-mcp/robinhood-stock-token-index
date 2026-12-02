@@ -5,13 +5,15 @@ import {
   decodeRobinhoodFixtureConfiguration,
   loadRobinhoodFixtureConfiguration,
 } from "./index-profiles.mjs";
-import { RpcResponseRejectedError } from "../collector/rpc-endpoint.mjs";
+import { RpcClient } from "../collector/rpc-client.mjs";
+import { marketDataRpcLimits, RpcResponseRejectedError, rpcMethods } from "../collector/rpc-endpoint.mjs";
 import { FakeSharedRpc } from "./shared-rpc-fixture.mjs";
 import {
   executeSharedCollectionPhase,
   prepareSharedCollectionPhase,
 } from "../collector/shared-collection.mjs";
 import {
+  marketDataBlockHash,
   marketDataConfigurationBytes,
   marketDataSwapLog,
 } from "./market-data-fixtures.mjs";
@@ -64,6 +66,155 @@ async function collectSharedPhase(inputs) {
     preparedPhase: prepared.preparedPhase,
   });
 }
+
+const capacityOriginBlock = 50_000_000n;
+const capacityOriginTimestamp = "2026-08-27T00:00:00.000Z";
+
+function capacityRpc({ configuration, blockTimes, swaps, maximumLogs = Infinity, overflow = "server" }) {
+  const finalizedBlock = capacityOriginBlock + BigInt(blockTimes.length - 1);
+  const originSeconds = Date.parse(capacityOriginTimestamp) / 1000;
+  const maximumResponseBytes = 524_288;
+  const blockRequests = [];
+  const logRequests = [];
+  let elapsed = 0n;
+  const quantity = (number) => `0x${BigInt(number).toString(16)}`;
+  const logs = swaps.map(([offset, poolIndex = 0]) => {
+    const poolId = configuration.poolIds.at(poolIndex);
+    const base = configuration.bases.find((candidate) => candidate.poolId === poolId);
+    return marketDataSwapLog({
+      configuration,
+      base,
+      blockNumber: capacityOriginBlock + BigInt(offset),
+      baseAmountRaw: 10n ** BigInt(base.decimals),
+      quoteAmountRaw: 1_000_000n,
+      logIndex: poolIndex === 0 ? 0 : 1,
+    });
+  });
+  const respond = ({ id, method, params }) => {
+    const response = { jsonrpc: "2.0", id };
+    if (method === rpcMethods.chainId) return { ...response, result: quantity(configuration.numericChainId) };
+    if (method === rpcMethods.getBlockByNumber) {
+      const selector = params[0];
+      const number = selector === "finalized" ? finalizedBlock : BigInt(selector);
+      blockRequests.push({ selector, number });
+      const offset = Number(number - capacityOriginBlock);
+      const timestamp = offset < 0 ? Math.max(0, originSeconds + offset * 60) : originSeconds + blockTimes[offset];
+      return { ...response, result: { number: quantity(number), hash: marketDataBlockHash(number), timestamp: quantity(timestamp) } };
+    }
+    assert.equal(method, rpcMethods.getLogs);
+    const [filter] = params;
+    const from = BigInt(filter.fromBlock);
+    const until = BigInt(filter.toBlock) + 1n;
+    const poolIds = filter.topics[1];
+    logRequests.push({ from, until, poolIds });
+    const matches = logs.filter((log) => (
+      BigInt(log.blockNumber) >= from && BigInt(log.blockNumber) < until && poolIds.includes(log.topics[1])
+    ));
+    if (matches.length > maximumLogs && overflow === "server") {
+      return { ...response, error: { code: -32000, message: `logs matched by query exceeds limit of ${maximumLogs}` } };
+    }
+    const success = { ...response, result: matches };
+    return matches.length > maximumLogs ? JSON.stringify(success).padEnd(maximumResponseBytes + 1, " ") : success;
+  };
+  const rpc = new RpcClient({
+    ...marketDataRpcLimits,
+    maximumResponseBytes,
+    url: "https://offline.example",
+    elapsedNowImplementation: () => elapsed,
+    sleepImplementation: async (milliseconds) => { elapsed += BigInt(milliseconds) * 1_000_000n; },
+    fetchImplementation: async (_url, { body }) => {
+      const request = JSON.parse(body);
+      const response = Array.isArray(request) ? request.map(respond) : respond(request);
+      return typeof response === "string" ? new Response(response) : Response.json(response);
+    },
+  });
+  return { rpc, logRequests, blockRequests };
+}
+
+function capacityState(configuration) {
+  return stateFor(configuration, configuration.bases, {
+    blockNumber: capacityOriginBlock.toString(), timestamp: capacityOriginTimestamp,
+  });
+}
+
+test("capacity division sends a strictly smaller physical filter even with sparse block times", async (t) => {
+  const admittedConfiguration = await loadRobinhoodFixtureConfiguration();
+  const { configuration } = admittedConfiguration;
+  const allPools = configuration.poolIds;
+  const midpoint = Math.floor(allPools.length / 2);
+  const cases = [
+    {
+      name: "one block with a server count cap",
+      blockTimes: [0, 900], swaps: [[0], [0, -1]], maximumLogs: 1,
+      expected: [[0, 1, allPools], [0, 1, allPools.slice(0, midpoint)], [0, 1, allPools.slice(midpoint)]],
+    },
+    {
+      name: "one block with a local byte cap",
+      blockTimes: [0, 900], swaps: [[0], [0, -1]], maximumLogs: 1, overflow: "bytes",
+      expected: [[0, 1, allPools], [0, 1, allPools.slice(0, midpoint)], [0, 1, allPools.slice(midpoint)]],
+    },
+    {
+      name: "effective UTC minute after the nominal midpoint",
+      blockTimes: [661, 662, 780, 781, 900], swaps: [[0], [1], [2], [3]], maximumLogs: 2,
+      expected: [[0, 4, allPools], [0, 2, allPools], [2, 4, allPools]],
+    },
+    {
+      name: "effective UTC minute before the nominal midpoint",
+      blockTimes: [0, 59, 60, 61, 900], swaps: [[0], [1], [2], [3]], maximumLogs: 2,
+      expected: [[0, 4, allPools], [0, 2, allPools], [2, 4, allPools]],
+    },
+    {
+      name: "several blocks in one UTC minute",
+      blockTimes: [420, 421, 459, 900], swaps: [[0], [1], [2]], maximumLogs: 1,
+      expected: [[0, 3, allPools], [0, 1, allPools], [1, 3, allPools], [1, 2, allPools], [2, 3, allPools]],
+    },
+  ];
+  for (const { name, blockTimes, swaps, maximumLogs, overflow, expected } of cases) {
+    await t.test(name, async () => {
+      const control = capacityRpc({ configuration, blockTimes, swaps });
+      const capped = capacityRpc({ configuration, blockTimes, swaps, maximumLogs, overflow });
+      const inputs = { admittedConfiguration, state: capacityState(configuration) };
+      const unrestricted = await collectSharedPhase({ ...inputs, rpcClients: [control.rpc] });
+      const split = await collectSharedPhase({ ...inputs, rpcClients: [capped.rpc] });
+      assert.deepEqual(split, unrestricted);
+      const intervals = capped.logRequests.map(({ from, until }) => (
+        [Number(from - capacityOriginBlock), Number(until - capacityOriginBlock)]
+      ));
+      assert.deepEqual(intervals, expected.map(([from, until]) => [from, until]));
+      assert.deepEqual(capped.logRequests.map(({ poolIds }) => poolIds), expected.map(([, , poolIds]) => poolIds));
+    });
+  }
+});
+
+test("header transfers are shared within one endpoint execution and fetched anew in the next", async () => {
+  const admittedConfiguration = await loadRobinhoodFixtureConfiguration();
+  const { configuration } = admittedConfiguration;
+  const blockTimes = Array.from({ length: 301 }, (_, offset) => offset * 3);
+  const swaps = [
+    ...Array.from({ length: 120 }, (_, offset) => [offset + 2]),
+    ...Array.from({ length: 121 }, (_, offset) => [offset + 145]),
+  ];
+  const control = capacityRpc({ configuration, blockTimes, swaps });
+  const capped = capacityRpc({ configuration, blockTimes, swaps, maximumLogs: 150 });
+  const inputs = { admittedConfiguration, state: capacityState(configuration) };
+  const unrestricted = await collectSharedPhase({ ...inputs, rpcClients: [control.rpc] });
+  const executeInputs = { ...inputs, rpcClients: [capped.rpc] };
+  const { preparedPhase } = await prepareSharedCollectionPhase(executeInputs);
+  const executions = [];
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    capped.blockRequests.length = 0;
+    const result = await executeSharedCollectionPhase({ ...executeInputs, preparedPhase });
+    assert.deepEqual(result, unrestricted);
+    assert.ok(capped.blockRequests.some(({ selector }) => selector === "finalized"));
+    const numbers = capped.blockRequests.map(({ number }) => number);
+    assert.ok(numbers.includes(capacityOriginBlock));
+    assert.ok(numbers.includes(capacityOriginBlock + 300n));
+    executions.push(numbers);
+  }
+  assert.deepEqual(executions[1], executions[0]);
+  const duplicates = executions[0].filter((number, index, numbers) => numbers.indexOf(number) !== index);
+  assert.deepEqual(duplicates, []);
+});
 
 test("one undivided request covers all PoolIds before capacity-only PoolId splitting", async () => {
   const admittedConfiguration = await loadRobinhoodFixtureConfiguration();

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
+import { diagnosticCounters, setDiagnosticSink } from "../collector/diagnostics.mjs";
 import { marketDataRpcLimits, RpcEndpointUnavailableError, RpcResponseRejectedError } from "../collector/rpc-endpoint.mjs";
 import { RpcClient } from "../collector/rpc-client.mjs";
 
@@ -56,6 +57,82 @@ const logRequest = Object.freeze({
   swapTopic: `0x${"3".repeat(64)}`,
   fromBlock: 1n,
   toBlock: 2n,
+});
+
+function captureDiagnostics(t) {
+  const events = [];
+  setDiagnosticSink((line) => events.push(JSON.parse(line.slice("market_data_diagnostic ".length))));
+  t.after(() => setDiagnosticSink(null));
+  return events;
+}
+
+test("RPC diagnostics distinguish a received batch limit from a locally skipped request", async (t) => {
+  const events = captureDiagnostics(t);
+  const requests = [];
+  const client = new RpcClient(clientOptions({
+    endpointIndex: 0,
+    fetchImplementation: async (_url, { body }) => {
+      requests.push(JSON.parse(body));
+      return new Response("fixture provider detail", { status: 429, headers: { "retry-after": "120" } });
+    },
+  }));
+  await assert.rejects(client.getBlockHeaders([blockExpectation(1), blockExpectation(2)], 100, headerTimeRange), {
+    reason: "http_unavailable", rpcMethod: "eth_getBlockByNumber",
+  });
+  await assert.rejects(client.getBlock(3n), { reason: "http_unavailable", rpcMethod: "eth_getBlockByNumber" });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].length, 2);
+  const received = events.filter(({ event }) => event === "rpc_http_failure");
+  assert.equal(received.length, 1);
+  assert.deepEqual(received[0], {
+    event: "rpc_http_failure", endpointIndex: 0, rpcMethod: "eth_getBlockByNumber", requestType: "batch",
+    itemCount: 2, attempt: 1, httpStatus: 429, hasRetryDeadline: true,
+  });
+  const skipped = events.filter(({ event }) => event === "rpc_request_skipped");
+  assert.deepEqual(skipped.map(({ requestType, itemCount, attempt, reason }) => ({ requestType, itemCount, attempt, reason })), [
+    { requestType: "batch", itemCount: 2, attempt: 2, reason: "retry_budget_exceeded" },
+    { requestType: "single", itemCount: 1, attempt: 1, reason: "retry_deadline_pending" },
+  ]);
+  assert.equal(diagnosticCounters().rpc_http_request_attempts, 1);
+  assert.equal(diagnosticCounters().rpc_request_item_attempts, 2);
+  assert.doesNotMatch(JSON.stringify(events), /fixture provider detail|https:\/\//u);
+});
+
+test("RPC diagnostics distinguish the delay budget from the attempt limit after identical 429 batches", async (t) => {
+  const cases = [
+    { maximumRpcAttempts: 7, maximumRpcRetryDelayMilliseconds: 60_000, reason: "retry_budget_exceeded" },
+    { maximumRpcAttempts: 6, maximumRpcRetryDelayMilliseconds: 120_000, reason: "retry_attempts_exhausted" },
+  ];
+  const expectations = Array.from({ length: 100 }, (_, index) => blockExpectation(index + 1));
+  for (const { reason, ...limits } of cases) {
+    await t.test(reason, async (t) => {
+      const events = captureDiagnostics(t);
+      const bodies = [];
+      const waits = [];
+      const client = new RpcClient(clientOptions({
+        ...marketDataRpcLimits,
+        ...limits,
+        endpointIndex: 0,
+        sleepImplementation: async (milliseconds) => { waits.push(milliseconds); },
+        fetchImplementation: async (_url, { body }) => {
+          bodies.push(body);
+          return new Response(null, { status: 429 });
+        },
+      }));
+      await assert.rejects(client.getBlockHeaders(expectations, 100, headerTimeRange), {
+        reason: "http_unavailable", rpcMethod: "eth_getBlockByNumber", httpStatus: 429,
+      });
+      assert.equal(bodies.length, 6);
+      assert.equal(new Set(bodies).size, 1);
+      assert.deepEqual(waits, [1500, 3000, 6000, 12000, 24000]);
+      assert.equal(diagnosticCounters().rpc_http_request_attempts, 6);
+      assert.equal(diagnosticCounters().rpc_request_item_attempts, 600);
+      assert.deepEqual(events.filter(({ event }) => event === "rpc_request_skipped"), [{
+        event: "rpc_request_skipped", endpointIndex: 0, rpcMethod: "eth_getBlockByNumber",
+        requestType: "batch", itemCount: 100, attempt: 7, reason,
+      }]);
+    });
+  }
 });
 
 test("only admitted read operations can create an RPC request", async () => {
@@ -543,7 +620,8 @@ test("Retry-After on the last attempt excludes later RPC methods until the exact
   const until = start + 120_000;
   const cases = [{ header: "120" }, { header: new Date(until).toUTCString() }, { header: "9007199254741", stillBlocked: true }];
   for (const { header, stillBlocked } of cases) {
-    await t.test(header, async () => {
+    await t.test(header, async (t) => {
+      const events = captureDiagnostics(t);
       let now = start;
       const sent = [];
       const controller = new AbortController();
@@ -565,6 +643,11 @@ test("Retry-After on the last attempt excludes later RPC methods until the exact
       now = until - 1;
       await assert.rejects(client.verifyChain(4663), { reason: "http_unavailable", httpStatus: 503, rpcMethod: "eth_chainId" });
       assert.deepEqual(sent, [["eth_getLogs", start]]);
+      assert.deepEqual(events.filter(({ event }) => event === "rpc_request_skipped")
+        .map(({ rpcMethod, attempt, reason }) => ({ rpcMethod, attempt, reason })), [
+        { rpcMethod: "eth_getLogs", attempt: 2, reason: "retry_attempts_exhausted" },
+        { rpcMethod: "eth_chainId", attempt: 1, reason: "retry_deadline_pending" },
+      ]);
 
       now = until;
       if (stillBlocked) {
@@ -638,6 +721,88 @@ test("RPC minimum spacing uses elapsed time when UTC steps forward", async () =>
   assert.deepEqual(sent, [0, 1_500]);
 });
 
+test("RPC minimum spacing survives a slow retry diagnostic", async (t) => {
+  let elapsed = 0;
+  const sent = [];
+  setDiagnosticSink((line) => {
+    if (JSON.parse(line.slice("market_data_diagnostic ".length)).event === "rpc_request_retried") elapsed += 900;
+  });
+  t.after(() => setDiagnosticSink(null));
+  const client = new RpcClient(clientOptions({
+    ...marketDataRpcLimits,
+    elapsedNowImplementation: () => BigInt(elapsed) * 1_000_000n,
+    sleepImplementation: async (milliseconds) => { elapsed += milliseconds; },
+    fetchImplementation: async (_url, { body }) => {
+      sent.push(elapsed);
+      if (sent.length === 1) return new Response(null, { status: 429 });
+      return Response.json({ jsonrpc: "2.0", id: JSON.parse(body).id, result: "0x1237" });
+    },
+  }));
+  await client.verifyChain(0x1237);
+  await client.verifyChain(0x1237);
+  assert.deepEqual(sent, [0, 1_500, 3_000]);
+  assert.equal(diagnosticCounters().rpc_http_request_attempts, sent.length);
+});
+
+test("RPC checks an HTTP date at handoff even when UTC changes as waits complete", async () => {
+  const start = Date.parse("2026-12-02T00:00:00Z");
+  const deadline = start + 2_000;
+  let elapsed = 0;
+  let utcOffset = 0;
+  let correctionScheduled = false;
+  const sent = [];
+  const client = new RpcClient(clientOptions({
+    ...marketDataRpcLimits,
+    elapsedNowImplementation: () => BigInt(elapsed) * 1_000_000n,
+    utcNowImplementation: () => {
+      const utc = start + elapsed + utcOffset;
+      if (utc === deadline && !correctionScheduled) {
+        correctionScheduled = true;
+        // Let pending wait continuations run before correcting UTC.
+        queueMicrotask(() => {
+          queueMicrotask(() => {
+            queueMicrotask(() => { utcOffset -= 1_000; });
+          });
+        });
+      }
+      return utc;
+    },
+    sleepImplementation: async (milliseconds) => { elapsed += milliseconds; },
+    fetchImplementation: async (_url, { body }) => {
+      sent.push(start + elapsed + utcOffset);
+      if (sent.length === 1) {
+        return new Response(null, { status: 429, headers: { "retry-after": new Date(deadline).toUTCString() } });
+      }
+      return Response.json({ jsonrpc: "2.0", id: JSON.parse(body).id, result: "0x1237" });
+    },
+  }));
+  await client.verifyChain(0x1237);
+  assert.equal(utcOffset, -1_000);
+  assert.deepEqual(sent, [start, deadline]);
+});
+
+test("RPC records a retry after invoking a transport that throws synchronously", async (t) => {
+  let handoffs = 0;
+  const retryHandoffs = [];
+  setDiagnosticSink((line) => {
+    if (JSON.parse(line.slice("market_data_diagnostic ".length)).event !== "rpc_request_retried") return;
+    retryHandoffs.push(handoffs);
+    throw new Error("unavailable diagnostic sink");
+  });
+  t.after(() => setDiagnosticSink(null));
+  const client = new RpcClient(clientOptions({
+    maximumRpcAttempts: 2,
+    fetchImplementation: () => {
+      handoffs += 1;
+      throw new TypeError("unavailable transport");
+    },
+  }));
+  await assert.rejects(client.verifyChain(0x1237), { reason: "transport_unavailable" });
+  assert.deepEqual(retryHandoffs, [2]);
+  assert.equal(diagnosticCounters().rpc_http_request_attempts, 2);
+  assert.equal(diagnosticCounters().rpc_request_item_attempts, 2);
+});
+
 test("all server-side HTTP failures receive the configured retries", async () => {
   let attempts = 0;
   const client = new RpcClient(clientOptions({
@@ -701,6 +866,69 @@ test("validated read server errors retry the identical admitted request", async 
     ),
   );
   assert.equal(exhaustedAttempts, 2);
+});
+
+test("an explicit RPC log result limit rejects the first request for capacity", async () => {
+  for (const limit of [10_000, 25]) {
+    let attempts = 0;
+    const message = `logs matched by query exceeds limit of ${limit}`;
+    const client = new RpcClient(clientOptions({
+      fetchImplementation: async (_url, { body }) => {
+        attempts += 1;
+        const { id } = JSON.parse(body);
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32000, message, data: "provider details" },
+        });
+      },
+    }));
+
+    await assert.rejects(client.getLogs(logRequest), (error) => {
+      assert.equal(attempts, 1);
+      assert.ok(error instanceof RpcResponseRejectedError);
+      assert.equal(error.reason, "log_result_limit_exceeded");
+      assert.equal(error.rpcMethod, "eth_getLogs");
+      assert.doesNotMatch(error.message, /logs matched|provider details/);
+      return true;
+    });
+  }
+});
+
+test("RPC log result limits require the admitted method, error, and envelope", async (t) => {
+  const limitMessage = "logs matched by query exceeds limit of 10000";
+  const scenarios = [
+    { name: "ordinary same-code error", message: "backend unavailable", reason: "rpc_error", attempts: 3 },
+    { name: "different code", code: -32005, reason: "rpc_error", attempts: 3 },
+    { name: "limit followed by additional text", message: `${limitMessage}: backend unavailable`, reason: "rpc_error", attempts: 3 },
+    { name: "zero limit", message: "logs matched by query exceeds limit of 0", reason: "rpc_error", attempts: 3 },
+    { name: "different method", method: "eth_chainId", reason: "rpc_error", attempts: 3 },
+    { name: "wrong response ID", idOffset: 1, reason: "response_envelope_invalid", attempts: 1 },
+    { name: "unexpected successful HTTP status", status: 201, reason: "rpc_error", attempts: 3 },
+    { name: "HTTP rate limit", status: 429, headers: { "retry-after": "120" }, reason: "http_unavailable", attempts: 1 },
+  ];
+
+  for (const scenario of scenarios) {
+    await t.test(scenario.name, async () => {
+      const bodies = [];
+      const client = new RpcClient(clientOptions({
+        fetchImplementation: async (_url, { body }) => {
+          bodies.push(body);
+          const { id } = JSON.parse(body);
+          return Response.json({
+            jsonrpc: "2.0",
+            id: id + (scenario.idOffset ?? 0),
+            error: { code: scenario.code ?? -32000, message: scenario.message ?? limitMessage },
+          }, { status: scenario.status ?? 200, headers: scenario.headers });
+        },
+      }));
+      const method = scenario.method ?? "eth_getLogs";
+      const response = method === "eth_getLogs" ? client.getLogs(logRequest) : client.verifyChain(0x1237);
+      await assert.rejects(response, { reason: scenario.reason, rpcMethod: method });
+      assert.equal(bodies.length, scenario.attempts);
+      assert.equal(new Set(bodies).size, 1);
+    });
+  }
 });
 
 test("invalid request, invalid parameters, and transaction rejection remain fatal", async () => {

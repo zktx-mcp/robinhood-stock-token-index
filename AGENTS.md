@@ -84,8 +84,10 @@ than detailed code, tests, measurements, external reviews, or former behavior.
 - One operation fixes configuration bytes, selected state, finalized block,
   complete-minute target, and ordered shared ranges before its first log read.
 - Attempt one PoolId-filtered request for the complete applicable PoolId set.
-  Divide only an actually oversized response, in deterministic time, block,
-  then PoolId-set order. Division cannot omit or duplicate an event.
+  Divide only on a measured decoded log response byte overflow or a validated
+  server log result count rejection admitted by the RPC contract. Divide in
+  deterministic time, block, then PoolId-set order without omitting or
+  duplicating an event.
 - Validate every returned Swap before classification or exclusion. A valid zero
   delta contributes coverage but no candle value.
 - One attempt uses one endpoint. After bounded endpoint availability failure,

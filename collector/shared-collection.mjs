@@ -1,5 +1,6 @@
 import { CandleAccumulator } from "./candles.mjs";
 import { canonicalBytes, canonicalJson, sha256Hex } from "./canonical.mjs";
+import { emitDiagnostic } from "./diagnostics.mjs";
 import {
   decodeMarketDataConfiguration,
   MarketDataConfigurationError,
@@ -96,6 +97,11 @@ function admitBlockIdentity(block, identities) {
   identities.blockByNumber.set(number, block);
   identities.blockNumberByHash.set(block.hash, number);
   return block;
+}
+
+async function readAttemptBlock(rpc, number, identities) {
+  const known = identities.blockByNumber.get(number.toString());
+  return known ?? admitBlockIdentity(await rpc.getBlock(number), identities);
 }
 
 function exactBlockIdentity(block) {
@@ -216,12 +222,14 @@ async function fixedFinalizedBlock(rpc, fixed, numericChainId) {
   return fixed;
 }
 
-async function resolveBoundary(rpc, timestamp, minimumBlock, finalized, blockIdentities, boundaryHeaders, upperBlockHint) {
+async function resolveBoundary(rpc, timestamp, minimumBlock, finalized, blockIdentities, boundaryHeaders, {
+  upperBlockHint, maximumBlockHeader = finalized,
+} = {}) {
   const timestampSeconds = parseUtcInstantSeconds(timestamp, "Shared range boundary", true);
   if (timestampSeconds > finalized.timestampSeconds) {
     throw new TypeError("Shared range boundary exceeds the fixed finalized block.");
   }
-  let upper = finalized;
+  let upper = maximumBlockHeader;
   let lower;
   for (const header of boundaryHeaders) {
     if (header.number < minimumBlock) continue;
@@ -234,21 +242,20 @@ async function resolveBoundary(rpc, timestamp, minimumBlock, finalized, blockIde
   if (lower !== undefined && lower.number >= upper.number) {
     throw rejectRpc("response_result_invalid", rpcMethods.getBlockByNumber);
   }
+  const readBlock = (number) => readAttemptBlock(rpc, number, blockIdentities);
   const number = await rpc.findFirstBlockAtOrAfterTimestamp(
     timestampSeconds,
     minimumBlock,
     upper.number,
-    { lowerBlockHeader: lower, maximumBlockHeader: upper, upperBlockHint },
+    { lowerBlockHeader: lower, maximumBlockHeader: upper, upperBlockHint, readBlock },
   );
   if (number > upper.number) {
     throw new RpcEndpointUnavailableError("required_resource_unavailable", {
       rpcMethod: rpcMethods.getBlockByNumber,
     });
   }
-  const block = number === upper.number ? upper : await rpc.getBlock(number);
-  const previous = number === 0n ? null : await rpc.getBlock(number - 1n);
-  admitBlockIdentity(block, blockIdentities);
-  if (previous !== null) admitBlockIdentity(previous, blockIdentities);
+  const block = await readBlock(number);
+  const previous = number === 0n ? null : await readBlock(number - 1n);
   if (
     block.number !== number
     || block.timestampSeconds < timestampSeconds
@@ -273,10 +280,8 @@ async function verifyExactBoundary(rpc, value, finalized, blockIdentities) {
     });
   }
   const timestampSeconds = parseUtcInstantSeconds(value.timestamp, "Exact collection boundary", true);
-  const block = number === finalized.number ? finalized : await rpc.getBlock(number);
-  const previous = number === 0n ? null : await rpc.getBlock(number - 1n);
-  admitBlockIdentity(block, blockIdentities);
-  if (previous !== null) admitBlockIdentity(previous, blockIdentities);
+  const block = await readAttemptBlock(rpc, number, blockIdentities);
+  const previous = number === 0n ? null : await readAttemptBlock(rpc, number - 1n, blockIdentities);
   if (
     block.number !== number
     || block.timestampSeconds < timestampSeconds
@@ -389,7 +394,7 @@ async function prepareEndpoint({ rpc, configuration, state, repair, fixedFinaliz
           finalized,
           blockIdentities,
           boundaryHeaders,
-          BigInt(configuredBase.startAnchor.blockNumber),
+          { upperBlockHint: BigInt(configuredBase.startAnchor.blockNumber) },
         ));
       }
       const until = boundaries.get(work.untilTimestamp);
@@ -423,7 +428,6 @@ async function prepareEndpoint({ rpc, configuration, state, repair, fixedFinaliz
     boundaries,
     boundaryHeaders,
     finalized,
-    minimumBlock,
     newSources: Object.freeze(newSources),
     plan,
     target,
@@ -494,17 +498,38 @@ function preparedPhaseOutput(admitted, prepared, state) {
   });
 }
 
-function responseTooLarge(error) {
+function logCapacityExceeded(error) {
   return error instanceof RpcResponseRejectedError
-    && error.reason === "response_too_large"
-    && error.rpcMethod === rpcMethods.getLogs;
+    && error.rpcMethod === rpcMethods.getLogs
+    && (error.reason === "response_too_large" || error.reason === "log_result_limit_exceeded");
 }
 
-async function collectCapacityPages({ rpc, range, poolIds, resolveMidpoint, signal, onPage }) {
+function capacitySplitTimestamp(range, blockByNumber) {
+  const fromSeconds = parseUtcInstantSeconds(range.fromTimestamp, "Capacity range start", true);
+  const untilSeconds = parseUtcInstantSeconds(range.untilTimestamp, "Capacity range end", true);
+  const minuteCount = (untilSeconds - fromSeconds) / minuteSeconds;
+  if (minuteCount === 1) return null;
+
+  const first = blockByNumber.get(range.fromBlock);
+  const last = blockByNumber.get((BigInt(range.untilBlock) - 1n).toString());
+  if (first === undefined || last === undefined || first.timestampSeconds > last.timestampSeconds
+    || first.timestampSeconds < fromSeconds || last.timestampSeconds >= untilSeconds) {
+    throw rejectRpc("response_result_invalid", rpcMethods.getBlockByNumber);
+  }
+  const earliest = (Math.floor(first.timestampSeconds / minuteSeconds) + 1) * minuteSeconds;
+  const latest = Math.floor(last.timestampSeconds / minuteSeconds) * minuteSeconds;
+  if (earliest > latest) return null;
+
+  const midpoint = fromSeconds + Math.floor(minuteCount / 2) * minuteSeconds;
+  return formatUtcInstant(Math.min(Math.max(midpoint, earliest), latest), "Capacity minute split");
+}
+
+async function collectCapacityPages({ rpc, range, poolIds, blockByNumber, resolveMidpoint, signal, onPage, sameMinute = false }) {
   signal?.throwIfAborted();
   const fromBlock = BigInt(range.fromBlock);
   const untilBlock = BigInt(range.untilBlock);
   if (fromBlock === untilBlock) return;
+  let capacityError;
   try {
     const rawLogs = await rpc.getLogs({
       address: range.poolManager,
@@ -517,48 +542,48 @@ async function collectCapacityPages({ rpc, range, poolIds, resolveMidpoint, sign
     await onPage(page);
     return;
   } catch (error) {
-    if (!responseTooLarge(error)) throw error;
+    if (!logCapacityExceeded(error)) throw error;
+    capacityError = error;
   }
-  const fromSeconds = parseUtcInstantSeconds(range.fromTimestamp, "Capacity range start", true);
-  const untilSeconds = parseUtcInstantSeconds(range.untilTimestamp, "Capacity range end", true);
-  const minuteCount = (untilSeconds - fromSeconds) / minuteSeconds;
-  if (minuteCount > 1) {
-    const middleSeconds = fromSeconds + Math.floor(minuteCount / 2) * minuteSeconds;
-    const middleTimestamp = formatUtcInstant(middleSeconds, "Capacity minute split");
-    const middleBlock = await resolveMidpoint(middleTimestamp);
-    const children = [
-      { ...range, untilBlock: middleBlock, untilTimestamp: middleTimestamp },
-      { ...range, fromBlock: middleBlock, fromTimestamp: middleTimestamp },
-    ];
-    for (const child of children) {
-      await collectCapacityPages({ rpc, range: child, poolIds, resolveMidpoint, signal, onPage });
-    }
-    return;
-  }
+  const failure = { reason: capacityError.reason, fromBlock: range.fromBlock, untilBlock: range.untilBlock, poolCount: poolIds.length };
   if (untilBlock - fromBlock > 1n) {
-    const middleBlock = ((fromBlock + untilBlock) >> 1n).toString();
+    const middleTimestamp = sameMinute ? null : capacitySplitTimestamp(range, blockByNumber);
+    const middleBlock = middleTimestamp === null
+      ? ((fromBlock + untilBlock) >> 1n).toString()
+      : await resolveMidpoint(middleTimestamp, fromBlock, untilBlock);
+    if (BigInt(middleBlock) <= fromBlock || BigInt(middleBlock) >= untilBlock) {
+      throw rejectRpc("response_result_invalid", rpcMethods.getBlockByNumber);
+    }
     const children = [
-      { ...range, untilBlock: middleBlock },
-      { ...range, fromBlock: middleBlock },
+      { ...range, untilBlock: middleBlock, untilTimestamp: middleTimestamp ?? range.untilTimestamp },
+      { ...range, fromBlock: middleBlock, fromTimestamp: middleTimestamp ?? range.fromTimestamp },
     ];
+    emitDiagnostic("rpc_log_range_split", { ...failure, dimension: middleTimestamp === null ? "block" : "time" });
     for (const child of children) {
-      await collectCapacityPages({ rpc, range: child, poolIds, resolveMidpoint, signal, onPage });
+      await collectCapacityPages({
+        rpc, range: child, poolIds, blockByNumber, resolveMidpoint, signal, onPage, sameMinute: middleTimestamp === null,
+      });
     }
     return;
   }
   if (poolIds.length > 1) {
     const middle = Math.floor(poolIds.length / 2);
+    emitDiagnostic("rpc_log_range_split", { ...failure, dimension: "pool_ids" });
     for (const childPoolIds of [poolIds.slice(0, middle), poolIds.slice(middle)]) {
       await collectCapacityPages({
         rpc,
         range,
         poolIds: Object.freeze(childPoolIds),
+        blockByNumber,
         resolveMidpoint,
         signal,
         onPage,
       });
     }
     return;
+  }
+  if (capacityError.reason === "log_result_limit_exceeded") {
+    throw new RpcEndpointUnavailableError(capacityError.reason, { rpcMethod: rpcMethods.getLogs });
   }
   throw new SharedCollectionCapacityError();
 }
@@ -574,7 +599,6 @@ function createPageAdmission({
 }) {
   return {
     accumulators,
-    blocks: new Map(),
     configuration,
     identities: createSwapPositionIdentities(),
     prepared,
@@ -637,6 +661,9 @@ async function admitPage(page, state) {
   const decodedEntries = [];
   const expectations = new Map();
   const changedBlocks = new Set();
+  const blocks = state.prepared.blockIdentities.blockByNumber;
+  const minimumTimestampSeconds = parseUtcInstantSeconds(page.range.fromTimestamp, "Page range start", true);
+  const maximumTimestampSeconds = parseUtcInstantSeconds(page.range.untilTimestamp, "Page range end", true);
   for (const swap of admitted) {
     const source = state.sources.get(swap.poolId);
     if (source === undefined) throw new TypeError("Shared plan PoolId has no admitted source.");
@@ -646,9 +673,13 @@ async function admitPage(page, state) {
     ));
     changedBlocks.add(admitBlockLogPosition(decoded.swapPosition, state.positionsByBlock));
     const blockKey = decoded.blockNumber.toString();
-    const knownBlock = state.blocks.get(blockKey);
+    const knownBlock = blocks.get(blockKey);
     if (knownBlock !== undefined && knownBlock.hash !== decoded.blockHash) {
       throw rejectRpc("response_result_invalid", rpcMethods.getLogs);
+    }
+    if (knownBlock !== undefined && (knownBlock.timestampSeconds < minimumTimestampSeconds
+      || knownBlock.timestampSeconds >= maximumTimestampSeconds)) {
+      throw rejectRpc("response_result_invalid", rpcMethods.getBlockByNumber);
     }
     if (knownBlock === undefined) {
       expectations.set(blockKey, Object.freeze({ number: decoded.blockNumber, hash: decoded.blockHash }));
@@ -661,15 +692,9 @@ async function admitPage(page, state) {
     : await state.rpc.getBlockHeaders(
       [...expectations.values()],
       maximumRpcBatchSize,
-      {
-        minimumTimestampSeconds: parseUtcInstantSeconds(page.range.fromTimestamp, "Page range start", true),
-        maximumTimestampSeconds: parseUtcInstantSeconds(page.range.untilTimestamp, "Page range end", true),
-      },
+      { minimumTimestampSeconds, maximumTimestampSeconds },
     );
-  for (const [number, header] of headers) {
-    admitBlockIdentity(header, state.prepared.blockIdentities);
-    state.blocks.set(number, header);
-  }
+  for (const header of headers.values()) admitBlockIdentity(header, state.prepared.blockIdentities);
   decodedEntries.sort((left, right) => compareSwapPosition(left.swapPosition, right.swapPosition));
   let previous = null;
   for (const decoded of decodedEntries) {
@@ -677,13 +702,13 @@ async function admitPage(page, state) {
       throw rejectRpc("response_result_invalid", rpcMethods.getLogs);
     }
     previous = decoded.swapPosition;
-    const header = state.blocks.get(decoded.blockNumber.toString());
+    const header = blocks.get(decoded.blockNumber.toString());
     if (
       header === undefined
       || header.number !== decoded.blockNumber
       || header.hash !== decoded.blockHash
-      || header.timestampSeconds < parseUtcInstantSeconds(page.range.fromTimestamp, "Swap range start", true)
-      || header.timestampSeconds >= parseUtcInstantSeconds(page.range.untilTimestamp, "Swap range end", true)
+      || header.timestampSeconds < minimumTimestampSeconds
+      || header.timestampSeconds >= maximumTimestampSeconds
     ) {
       throw rejectRpc("response_result_invalid", rpcMethods.getBlockByNumber);
     }
@@ -750,14 +775,16 @@ async function collectPrepared({
       rpc,
       range: requestRange,
       poolIds: range.poolIds,
-      resolveMidpoint: async (timestamp) => (
+      blockByNumber: prepared.blockIdentities.blockByNumber,
+      resolveMidpoint: async (timestamp, fromBlock, untilBlock) => (
         await resolveBoundary(
           rpc,
           timestamp,
-          prepared.minimumBlock,
+          fromBlock,
           prepared.finalized,
           prepared.blockIdentities,
           prepared.boundaryHeaders,
+          { maximumBlockHeader: prepared.blockIdentities.blockByNumber.get((untilBlock - 1n).toString()) },
         )
       ).blockNumber,
       signal,
@@ -879,6 +906,7 @@ async function prepareWithEndpoints({
   const failures = [];
   for (let endpointIndex = 0; endpointIndex < rpcClients.length; endpointIndex += 1) {
     signal?.throwIfAborted();
+    if (endpointIndex > 0) emitDiagnostic("rpc_fallback_started", { stage: "preparation", endpointIndex });
     try {
       const prepared = await prepareEndpoint({
         rpc: rpcClients[endpointIndex],
@@ -895,6 +923,7 @@ async function prepareWithEndpoints({
       if (!(error instanceof RpcEndpointUnavailableError)) throw error;
       const failure = endpointFailure(error, endpointIndex);
       failures.push(failure);
+      emitDiagnostic("rpc_endpoint_unavailable", { stage: "preparation", ...failure });
       onEndpointFailure?.(failure);
     }
   }
@@ -959,6 +988,7 @@ export async function executeSharedCollectionPhase({
   const failures = [];
   for (let endpointIndex = 0; endpointIndex < rpcClients.length; endpointIndex += 1) {
     signal?.throwIfAborted();
+    if (endpointIndex > 0) emitDiagnostic("rpc_fallback_started", { stage: "collection", phase: preparedPhase.phase, endpointIndex });
     try {
       const prepared = await prepareEndpoint({
         rpc: rpcClients[endpointIndex],
@@ -997,6 +1027,7 @@ export async function executeSharedCollectionPhase({
       if (!(error instanceof RpcEndpointUnavailableError)) throw error;
       const failure = endpointFailure(error, endpointIndex);
       failures.push(failure);
+      emitDiagnostic("rpc_endpoint_unavailable", { stage: "collection", phase: preparedPhase.phase, ...failure });
       onEndpointFailure?.(failure);
     }
   }

@@ -289,6 +289,57 @@ test("UTC correction does not shorten a relative GitHub redirect wait", async ()
   assert.deepEqual(sent, [0, 5_000]);
 });
 
+test("public Range redirects confirm their absolute deadline at fetch handoff", async (t) => {
+  for (const rollback of [false, true]) {
+    await t.test(rollback ? "UTC moves back after the deadline check" : "UTC stays steady", async () => {
+      const bytes = Buffer.from("first-membersecond-member");
+      const epoch = Date.parse("2026-12-02T00:00:00.000Z");
+      const deadline = epoch + 2_000;
+      let elapsed = 0;
+      let utcOffset = 0;
+      let rollbackScheduled = false;
+      const requests = [];
+      const store = new GitHubReleaseStore({
+        repository: "owner/index",
+        userAgent: "robinhood-token-index",
+        maximumArtifactBytes: 1_000_000,
+        utcNowImplementation: () => {
+          const utc = epoch + elapsed + utcOffset;
+          if (rollback && !rollbackScheduled && utc === deadline) {
+            rollbackScheduled = true;
+            queueMicrotask(() => { utcOffset -= 1_000; });
+          }
+          return utc;
+        },
+        elapsedNowImplementation: () => BigInt(elapsed) * 1_000_000n,
+        waitImplementation: async (milliseconds) => { elapsed += milliseconds; },
+        fetchImplementation: async (target, init) => {
+          requests.push({
+            host: new URL(target).hostname,
+            utc: epoch + elapsed + utcOffset,
+            range: new Headers(init.headers).get("range"),
+          });
+          if (requests.length === 1) {
+            return new Response(null, { status: 302, headers: {
+              location: "https://objects.example/asset", "retry-after": new Date(deadline).toUTCString(),
+            } });
+          }
+          return new Response(bytes.subarray(12, 18), {
+            status: 206, headers: { "content-range": `bytes 12-17/${bytes.byteLength}` },
+          });
+        },
+      });
+      assert.deepEqual(await store.readMarketDataAsset(dataIdentity(bytes), { from: 12, until: 18 }), bytes.subarray(12, 18));
+      assert.equal(utcOffset, rollback ? -1_000 : 0);
+      assert.deepEqual(requests, [
+        { host: "github.com", utc: epoch, range: "bytes=12-17" },
+        { host: "objects.example", utc: deadline, range: "bytes=12-17" },
+      ]);
+      assert.equal(elapsed, rollback ? 3_000 : 2_000);
+    });
+  }
+});
+
 test("GitHub reconciliation checks relative waits and UTC resets before sending", async (t) => {
   const cases = [
     { name: "relative only", retryAfter: "5", shift: 1_000, expected: 5_000 },
