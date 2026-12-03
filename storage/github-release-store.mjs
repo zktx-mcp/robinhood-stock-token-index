@@ -298,6 +298,19 @@ export class GitHubReleaseStore {
     this.signal = signal;
   }
 
+  publicReadView() {
+    return new GitHubReleaseStore({
+      repository: this.repository,
+      maximumArtifactBytes: this.#maximumArtifactBytes,
+      fetchImplementation: this.fetch,
+      elapsedNowImplementation: this.#elapsedNow,
+      utcNowImplementation: this.#utcNow,
+      signal: this.signal,
+      userAgent: this.#userAgent,
+      waitImplementation: this.#wait,
+    });
+  }
+
   #requireWriteToken() {
     if (this.#token === undefined) throw new Error("GitHub token is required for storage mutation.");
   }
@@ -977,11 +990,16 @@ export class GitHubReleaseStore {
     await this.#deleteAsset(release.id, asset);
   }
 
-  async listMarketDataAssets(releaseTag) {
+  async listMarketDataAssets(releaseTag, { requireFreshRelease = false } = {}) {
     validateMarketDataReleaseTag(releaseTag);
+    if (requireFreshRelease) this.#releases.delete(releaseTag);
     const release = await this.#getRelease(releaseTag);
-    if (release === null) return Object.freeze([]);
-    return Object.freeze((await this.#listAssets(release.id)).map((asset) => Object.freeze({
+    if (release === null) {
+      if (requireFreshRelease) throw new GitHubStorageError("get_release", "not_found");
+      return Object.freeze([]);
+    }
+    const assets = requireFreshRelease ? await this.#refreshAssets(release.id) : await this.#listAssets(release.id);
+    return Object.freeze(assets.map((asset) => Object.freeze({
       assetName: asset.name,
       bytes: asset.size,
       sha256: asset.digest?.slice("sha256:".length) ?? null,

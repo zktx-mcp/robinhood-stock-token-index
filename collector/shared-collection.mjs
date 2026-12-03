@@ -312,7 +312,21 @@ function addBoundary(boundaries, boundary) {
   return boundary;
 }
 
-async function prepareEndpoint({ rpc, configuration, state, repair, fixedFinalized, previousTarget }) {
+function nextCurrentEndHint(plan, currentUntil, previousCurrentWork) {
+  if (previousCurrentWork === undefined || currentUntil === undefined
+    || previousCurrentWork.untilTimestamp !== currentUntil.timestamp
+    || previousCurrentWork.untilBlock !== currentUntil.blockNumber) return;
+  const current = plan.work.find(({ kind }) => kind === "current");
+  const start = Date.parse(currentUntil.timestamp);
+  const slice = sharedCollectionSliceSeconds * 1_000;
+  if (current === undefined || start - Date.parse(previousCurrentWork.fromTimestamp) !== slice
+    || Date.parse(current.untilTimestamp) - start !== slice) return;
+  const startBlock = BigInt(currentUntil.blockNumber);
+  const width = startBlock - BigInt(previousCurrentWork.fromBlock);
+  if (width > 0n) return { timestamp: current.untilTimestamp, blockNumber: startBlock + width };
+}
+
+async function prepareEndpoint({ rpc, configuration, state, repair, fixedFinalized, previousTarget, previousCurrentWork }) {
   const finalized = await fixedFinalizedBlock(rpc, fixedFinalized, configuration.numericChainId);
   const blockIdentities = createBlockIdentities();
   admitBlockIdentity(finalized, blockIdentities);
@@ -339,6 +353,7 @@ async function prepareEndpoint({ rpc, configuration, state, repair, fixedFinaliz
   }
   const target = Object.freeze({ blockNumber: targetBoundary.blockNumber, timestamp: targetTimestamp });
   const plan = planSharedCollectionPhase({ configuration, state, target, repair });
+  const currentEndHint = nextCurrentEndHint(plan, state?.currentUntil, previousCurrentWork);
   const boundaries = new Map([[targetTimestamp, targetBoundary]]);
   const workBoundaryTimestamps = new Set();
   for (const work of plan.work) {
@@ -368,6 +383,7 @@ async function prepareEndpoint({ rpc, configuration, state, repair, fixedFinaliz
         finalized,
         blockIdentities,
         boundaryHeaders,
+        { upperBlockHint: timestamp === currentEndHint?.timestamp ? currentEndHint.blockNumber : undefined },
       ));
     }
   }
@@ -964,8 +980,11 @@ export async function prepareSharedCollectionPhase({
       && sameBlock(fixedFinalized, fixedFinalizedInput(previousPreparation.preparedPhase.finalizedBlock))
       ? previousPreparation.targetBoundary
       : undefined;
+    const previousCurrentWork = previousTarget === undefined
+      ? undefined
+      : previousPreparation.preparedPhase.work.find(({ kind }) => kind === "current");
     let prepared = await prepareEndpoint({
-      rpc, configuration: inputs.configuration, state: inputs.state, repair, fixedFinalized, previousTarget,
+      rpc, configuration: inputs.configuration, state: inputs.state, repair, fixedFinalized, previousTarget, previousCurrentWork,
     });
     const preparedPhase = preparedPhaseOutput(inputs.admitted, prepared, inputs.state);
     return Object.freeze({

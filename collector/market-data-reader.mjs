@@ -28,8 +28,10 @@ function storedData(action) {
 export function createMarketDataReader({ configuration, store, maximumBytes }) {
   if (!Number.isSafeInteger(maximumBytes) || maximumBytes <= 0) throw new Error("Market-data byte boundary is invalid.");
   const releaseCache = new Map();
-  async function releaseAssets(tag) {
-    if (!releaseCache.has(tag)) releaseCache.set(tag, await store.listMarketDataAssets(tag));
+  async function releaseAssets(tag, requireFreshRelease = false) {
+    if (requireFreshRelease || !releaseCache.has(tag)) {
+      releaseCache.set(tag, await store.listMarketDataAssets(tag, { requireFreshRelease }));
+    }
     return releaseCache.get(tag);
   }
   async function provePhysicalAsset(entry) {
@@ -76,10 +78,10 @@ export function createMarketDataReader({ configuration, store, maximumBytes }) {
           : validateBaseResolutionFile;
     return readMember(root, reference, validator);
   }
-  async function selectedRoot() {
+  async function selectedRoot({ requireFreshCatalog = false } = {}) {
     const candidates = [];
     const sequences = new Set();
-    for (const asset of await releaseAssets("market-data-catalog")) {
+    for (const asset of await releaseAssets("market-data-catalog", requireFreshCatalog)) {
       const parsed = parseRootAssetName(asset.assetName);
       if (parsed === null || asset.state !== "uploaded") continue;
       if (sequences.has(parsed.publicationSequence)) throw new StoredDataIntegrityError();
@@ -108,8 +110,8 @@ export function createMarketDataReader({ configuration, store, maximumBytes }) {
     });
     return Object.freeze({ gzipBytes, identity: Object.freeze(selected.identity), root });
   }
-  async function selection() {
-    const selected = await selectedRoot();
+  async function selection(selected) {
+    if (selected === undefined) selected = await selectedRoot();
     if (selected === null) return null;
     const baseStates = {};
     for (const address of Object.keys(selected.root.baseCurrencies)) {

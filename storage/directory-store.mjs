@@ -98,6 +98,10 @@ export class DirectoryStore {
     this.mutationReady = null;
   }
 
+  publicReadView() {
+    return this;
+  }
+
   async #prepareMutation() {
     this.signal?.throwIfAborted();
     if (this.mutationReady === null) {
