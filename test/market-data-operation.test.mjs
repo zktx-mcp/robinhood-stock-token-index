@@ -418,8 +418,8 @@ test("collect and repair stop before writing when a retained day Range fails in 
   }
 });
 
-test("current catch-up stops at the fixed target or after four published slices", async (t) => {
-  for (const [gap, slices] of [[20, [15, 5]], [45, [15, 15, 15]], [75, [15, 15, 15, 15]]]) {
+test("current catch-up stops at the fixed target or after three published slices", async (t) => {
+  for (const [gap, slices] of [[20, [15, 5]], [40, [15, 15, 10]], [75, [15, 15, 15]]]) {
     await t.test(`${gap}-minute gap`, async (t) => {
       const { admittedConfiguration, configuration, store, makeReader, makeRpc } = await operationFixture(t);
       const collect = (rpc) => runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [rpc], store });
@@ -455,38 +455,38 @@ test("current catch-up stops at the fixed target or after four published slices"
   }
 });
 
-test("an interrupted fourth current slice leaves three selected phases and resumes the recorded slice", async (t) => {
+test("an interrupted third current slice leaves two selected phases and resumes the recorded slice", async (t) => {
   const { admittedConfiguration, configuration, store, makeReader, makeRpc } = await operationFixture(t);
   const collect = (rpc) => runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [rpc], store });
   await collect(makeRpc(30));
   const previous = await makeReader().selectedRoot();
-  const fourthSequence = previous.root.publicationSequence + 4;
+  const thirdSequence = previous.root.publicationSequence + 3;
   const write = store.writeMarketDataAsset.bind(store);
   store.writeMarketDataAsset = (identity, bytes) => {
-    if (identity.assetName.startsWith(`root-s${fourthSequence}-`)) throw new Error("Interrupted fourth root upload.");
+    if (identity.assetName.startsWith(`root-s${thirdSequence}-`)) throw new Error("Interrupted third root upload.");
     return write(identity, bytes);
   };
   try {
-    await assert.rejects(collect(makeRpc(90)), /Interrupted fourth root upload/);
+    await assert.rejects(collect(makeRpc(75)), /Interrupted third root upload/);
   } finally {
     store.writeMarketDataAsset = write;
   }
   const committed = await makeReader().selectedRoot();
-  assert.equal(committed.root.publicationSequence, fourthSequence - 1);
-  assert.equal(committed.root.currentUntil.timestamp, "2026-08-27T01:15:00.000Z");
+  assert.equal(committed.root.publicationSequence, thirdSequence - 1);
+  assert.equal(committed.root.currentUntil.timestamp, "2026-08-27T01:00:00.000Z");
   const pending = await store.readMarketDataPublication();
   assert.equal(pending.status, "uploaded");
   const { value: record } = decodeArtifact(pending.bytes, maximumBytes);
   assert.deepEqual(record.previousRoot, committed.identity);
-  const rpc = makeRpc(95);
+  const rpc = makeRpc(80);
   const replay = await collect(rpc);
   assert.equal(replay.recovery.status, "replay_required");
   assert.deepEqual(replay.phases[0].root, record.nextRoot);
   assert.deepEqual(replay.phases[0].finalizedBlock, record.finalizedBlock);
   assert.deepEqual(rpc.logRequests[0], {
-    fromBlock: originBlock + 75n, toBlock: originBlock + 89n, poolIds: configuration.poolIds,
+    fromBlock: originBlock + 60n, toBlock: originBlock + 74n, poolIds: configuration.poolIds,
   });
-  assert.equal((await makeReader().selectedRoot()).root.currentUntil.timestamp, "2026-08-27T01:30:00.000Z");
+  assert.equal((await makeReader().selectedRoot()).root.currentUntil.timestamp, "2026-08-27T01:15:00.000Z");
   assert.equal((await store.readMarketDataPublication()).status, "absent");
 });
 

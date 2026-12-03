@@ -177,8 +177,8 @@ INDEX_RPC_FALLBACK_URL_1
 ```
 
 One collect command fixes one finalized block. It can temporarily publish up
-to four independently durable slices of up to 15 minutes while catching up.
-The third and fourth phases require a remaining current gap. Current work
+to three independently durable slices of up to 15 minutes while catching up.
+The third phase requires a remaining current gap. Current work
 precedes history, and a later failure preserves the last selected root.
 
 Verify one complete selected root:

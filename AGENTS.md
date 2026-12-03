@@ -111,8 +111,8 @@ than detailed code, tests, measurements, external reviews, or former behavior.
   exclusive coverage end. Only after publication does the common coverage end
   become the selected root's `currentUntil`.
 - A collect command fixes one finalized block. During catch-up it can publish
-  up to four independently durable phases, with the third and fourth available
-  only while a current gap remains. A later failure cannot remove an already
+  up to three independently durable phases, with the third available only
+  while a current gap remains. A later failure cannot remove an already
   selected phase.
 - Store at most twelve UTC calendar months. A crossing UTC day or month file may
   retain a bounded earlier prefix outside the selected range.

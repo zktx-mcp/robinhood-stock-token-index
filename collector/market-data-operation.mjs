@@ -18,7 +18,7 @@ import { maximumMarketDataAssetBytes } from "./market-data-assets.mjs";
 import { diagnosticError, emitDiagnostic } from "./diagnostics.mjs";
 
 const standardCollectPhaseLimit = 2;
-const currentCatchUpPhaseLimit = 4;
+const currentCatchUpPhaseLimit = 3;
 
 function sameValue(left, right) {
   return canonicalBytes(left).equals(canonicalBytes(right));
