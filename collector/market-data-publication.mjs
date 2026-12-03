@@ -252,18 +252,6 @@ async function validateLocalSelectionTransition({ admittedConfiguration, maximum
     || !sameValue(expectedSuperseded, recording.publicationRecord.supersededAssets)
   ) throw new Error("Recording membership transition differs from the candidate publication.");
   const marketDataReader = reader(admittedConfiguration.configuration, store, maximumBytes);
-  const previousValues = new Map();
-  const readPrevious = async (reference) => {
-    if (reference === undefined || previousSelected === null) return null;
-    const identity = parseMarketDataLogicalId(reference.logicalId);
-    if (identity.kind === "state" && previousSelection?.baseStates[identity.baseCurrencyAddress] !== undefined) {
-      return previousSelection.baseStates[identity.baseCurrencyAddress];
-    }
-    if (!previousValues.has(reference.logicalId)) {
-      previousValues.set(reference.logicalId, await marketDataReader.readLogicalMember(previousSelected.root, reference));
-    }
-    return previousValues.get(reference.logicalId);
-  };
   const readNext = async (reference) => {
     if (reference === undefined) return null;
     const local = localMembers.get(reference.logicalId);
@@ -274,12 +262,13 @@ async function validateLocalSelectionTransition({ admittedConfiguration, maximum
     if (previousSelected === null) throw new StoredDataIntegrityError();
     return marketDataReader.readLogicalMember(recording.root, reference);
   };
+  let previousClosure;
   if (previousSelected !== null) {
     const previousMembership = selectedLogicalAssetMap(previousSelected.root.assets);
     const previousReplacementIds = recording.logicalTransition.replacements
       .map((replacement) => replacement.logicalId)
       .filter((logicalId) => previousMembership.has(logicalId));
-    const previousClosure = await validateMarketDataSelectionClosure({
+    previousClosure = await validateMarketDataSelectionClosure({
       changedLogicalIds: previousReplacementIds,
       configuration: admittedConfiguration.configuration,
       readLogicalFile: (reference) => marketDataReader.readLogicalMember(previousSelected.root, reference),
@@ -295,6 +284,22 @@ async function validateLocalSelectionTransition({ admittedConfiguration, maximum
       ) throw new Error("An unchanged logical file cannot be replaced.");
     }
   }
+  const previousReferences = previousClosure?.references ?? new Map();
+  const previousValues = previousClosure?.values ?? new Map();
+  const readPrevious = async (reference) => {
+    if (reference === undefined || previousSelected === null) return null;
+    const { logicalId } = reference;
+    const identity = parseMarketDataLogicalId(logicalId);
+    if (identity.kind === "state" && previousSelection?.baseStates[identity.baseCurrencyAddress] !== undefined) {
+      return previousSelection.baseStates[identity.baseCurrencyAddress];
+    }
+    const known = previousReferences.get(logicalId);
+    if (known !== undefined && sameValue(known, reference)) return previousValues.get(logicalId);
+    const value = await marketDataReader.readLogicalMember(previousSelected.root, reference);
+    previousReferences.set(logicalId, reference);
+    previousValues.set(logicalId, value);
+    return value;
+  };
   const changed = new Set();
   for (const logicalId of changedLogicalIds(recording.publicationRecord.previousAssets, recording.root.assets)) changed.add(logicalId);
   for (const logicalId of localMembers.keys()) changed.add(logicalId);
@@ -313,6 +318,8 @@ async function validateLocalSelectionTransition({ admittedConfiguration, maximum
     readNext,
     readPrevious,
   });
+  previousReferences.clear();
+  previousValues.clear();
   await validateMarketDataSelectionClosure({
     changedLogicalIds: expanded,
     configuration: admittedConfiguration.configuration,

@@ -305,6 +305,119 @@ test("header throttling after a verified log child requires a complete new endpo
   }
 });
 
+test("publication reads the previous month once in its own validation", async (t) => {
+  for (const missingAtPublication of [false, true]) {
+    await t.test(missingAtPublication ? "missing from the fresh listing" : "present in the fresh listing", async (t) => {
+      const { admittedConfiguration, configuration, store, makeReader, makeRpc, swap } = await operationFixture(t);
+      await runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [makeRpc(30)], store });
+      const previous = await makeReader().selection();
+      const base = configuration.bases[0];
+      const month = previous.baseStates[base.baseCurrencyAddress].months[0];
+      const asset = previous.root.assets.find(({ sha256 }) => sha256 === month.assetSha256);
+      const read = store.readMarketDataAsset.bind(store);
+      const list = store.listMarketDataAssets.bind(store);
+      const write = store.writeMarketDataAsset.bind(store);
+      let recordingMonthReads = 0;
+      let validationMonthReads = 0;
+      let recheckedRoot = false;
+      let recheckedListing = false;
+      let writes = 0;
+      store.readMarketDataAsset = (identity, range) => {
+        if (writes === 0 && identity.assetName === asset.assetName && range?.from === month.from && range.until === month.until) {
+          if (recheckedRoot) validationMonthReads += 1;
+          else recordingMonthReads += 1;
+        }
+        if (recordingMonthReads > 0 && identity.assetName === previous.identity.assetName) recheckedRoot = true;
+        return read(identity, range);
+      };
+      store.listMarketDataAssets = async (tag) => {
+        const assets = await list(tag);
+        if (writes !== 0 || !recheckedRoot || tag !== asset.releaseTag) return assets;
+        recheckedListing = true;
+        return missingAtPublication ? assets.filter(({ assetName }) => assetName !== asset.assetName) : assets;
+      };
+      store.writeMarketDataAsset = (identity, bytes) => {
+        writes += 1;
+        return write(identity, bytes);
+      };
+      const collection = runMarketDataCollectOperation({
+        admittedConfiguration, rpcClients: [makeRpc(45, { logs: [swap(base)] })], store,
+      });
+      if (missingAtPublication) {
+        await assert.rejects(collection, { name: "StoredDataIntegrityError" });
+        assert.equal(writes, 0);
+        assert.equal((await store.readMarketDataPublication()).status, "absent");
+        assert.deepEqual((await makeReader().selectedRoot()).identity, previous.identity);
+      } else {
+        assert.equal((await collection).phases[0].status, "published");
+        assert.equal(recordingMonthReads, 1);
+        assert.equal(validationMonthReads, 1);
+      }
+      assert.equal(recheckedListing, true);
+    });
+  }
+});
+
+test("collect and repair stop before writing when a retained day Range fails in publication validation", async (t) => {
+  for (const operation of ["collect", "repair"]) {
+    await t.test(operation, async (t) => {
+      const { admittedConfiguration, configuration, store, makeReader, makeRpc, swap } = await operationFixture(t);
+      const [base] = configuration.bases;
+      const options = { admittedConfiguration, store };
+      const rpc = (end, swapOffset, quoteAmountRaw = 1_000_000n) => makeRpc(end, {
+        originTimestamp: "2026-08-27T23:45:00.000Z",
+        logs: [swap(base, { blockNumber: originBlock + BigInt(swapOffset), quoteAmountRaw })],
+      });
+      await runMarketDataCollectOperation({ ...options, rpcClients: [rpc(15, 1)] });
+      if (operation === "repair") await runMarketDataCollectOperation({ ...options, rpcClients: [rpc(30, 16)] });
+      const previous = await makeReader().selection();
+      const month = await makeReader().baseMonth(previous, base.baseCurrencyAddress, "2026-08");
+      const day = month.value.days.find(({ logicalId }) => logicalId.endsWith("2026-08-27"));
+      assert.ok(day);
+      const read = store.readMarketDataAsset.bind(store);
+      const readPublication = store.readMarketDataPublication.bind(store);
+      let recordingReads = 0;
+      let validationReads = 0;
+      let validating = false;
+      store.readMarketDataPublication = () => {
+        if (recordingReads > 0) validating = true;
+        return readPublication();
+      };
+      store.readMarketDataAsset = async (identity, range) => {
+        const bytes = await read(identity, range);
+        if (identity.sha256 !== day.assetSha256 || range?.from !== day.from || range.until !== day.until) return bytes;
+        if (validating) {
+          validationReads += 1;
+          return Buffer.alloc(bytes.length);
+        }
+        recordingReads += 1;
+        return bytes;
+      };
+      store.writeMarketDataAsset = () => assert.fail("Publication must stop before writing.");
+      store.removeMarketDataAsset = () => assert.fail("Publication must stop before deleting.");
+      const work = operation === "collect"
+        ? runMarketDataCollectOperation({ ...options, rpcClients: [rpc(30, 16)] })
+        : runMarketDataRepairOperation({
+          ...options,
+          rpcClients: [rpc(30, 16, 2_000_000n)],
+          repair: {
+            baseCurrencyAddress: base.baseCurrencyAddress,
+            fromBlock: (originBlock + 15n).toString(),
+            fromTimestamp: "2026-08-28T00:00:00.000Z",
+            poolId: base.poolId,
+            untilBlock: (originBlock + 30n).toString(),
+            untilTimestamp: "2026-08-28T00:15:00.000Z",
+          },
+        });
+      await assert.rejects(work, { name: "StoredDataIntegrityError" });
+      assert.ok(recordingReads > 0);
+      assert.equal(validationReads, 1);
+      assert.equal((await store.readMarketDataPublication()).status, "absent");
+      assert.deepEqual((await makeReader().selectedRoot()).identity, previous.identity);
+    });
+  }
+});
+
 test("a terminal history log limit preserves the current phase selected by the same command", async (t) => {
   const { admittedConfiguration, configuration, store, makeReader, makeRpc, swap } = await operationFixture(t);
   await runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [makeRpc(30)], store });
