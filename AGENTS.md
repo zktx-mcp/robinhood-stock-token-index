@@ -189,15 +189,10 @@ than detailed code, tests, measurements, external reviews, or former behavior.
 
 ## Work policy
 
-- Before starting any repository task, re-read the current sources and output
-  the following to the user before taking task action: the complete `Project
-  purpose and boundary` section above verbatim; the exact purpose and product
-  goal text of every accepted plan applicable to the task verbatim; and the
-  user's exact current task purpose and requested work text verbatim. Do not
-  reconstruct this text from memory or replace, shorten, paraphrase, normalize,
-  reinterpret, or omit any part of it. If no accepted plan applies, state that
-  fact instead of inventing one. Identify implementation means separately only
-  after these unchanged authorities have been printed.
+- Before starting a repository task, read this file, the current sources, and
+  the applicable accepted plan. State the current goal and scope briefly when
+  needed for the work. Cite the relevant facts when they affect a decision.
+  Distinguish the requested outcome from its implementation means.
 - Inspect repository state before editing and preserve unrelated changes. Do
   not commit unless the user explicitly asks.
 - Always locate the current work inside the complete dependency chain and trace
