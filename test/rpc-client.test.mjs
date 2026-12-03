@@ -86,13 +86,17 @@ test("RPC diagnostics distinguish a received batch limit from a locally skipped 
   assert.equal(received.length, 1);
   assert.deepEqual(received[0], {
     event: "rpc_http_failure", endpointIndex: 0, rpcMethod: "eth_getBlockByNumber", requestType: "batch",
-    itemCount: 2, attempt: 1, httpStatus: 429, hasRetryDeadline: true,
+    itemCount: 2, blockSelector: "number", attempt: 1, httpStatus: 429, hasRetryDeadline: true,
+    retryAfterKind: "delta", retryAfterMilliseconds: 120_000,
   });
   const skipped = events.filter(({ event }) => event === "rpc_request_skipped");
   assert.deepEqual(skipped.map(({ requestType, itemCount, attempt, reason }) => ({ requestType, itemCount, attempt, reason })), [
     { requestType: "batch", itemCount: 2, attempt: 2, reason: "retry_budget_exceeded" },
     { requestType: "single", itemCount: 1, attempt: 1, reason: "retry_deadline_pending" },
   ]);
+  assert.ok(skipped.every(({ waitedMilliseconds, remainingRetryBudgetMilliseconds, requiredDelayMilliseconds }) => (
+    waitedMilliseconds === 0 && remainingRetryBudgetMilliseconds === 10_000 && requiredDelayMilliseconds === 120_000
+  )));
   assert.equal(diagnosticCounters().rpc_http_request_attempts, 1);
   assert.equal(diagnosticCounters().rpc_request_item_attempts, 2);
   assert.doesNotMatch(JSON.stringify(events), /fixture provider detail|https:\/\//u);
@@ -129,8 +133,81 @@ test("RPC diagnostics distinguish the delay budget from the attempt limit after 
       assert.equal(diagnosticCounters().rpc_request_item_attempts, 600);
       assert.deepEqual(events.filter(({ event }) => event === "rpc_request_skipped"), [{
         event: "rpc_request_skipped", endpointIndex: 0, rpcMethod: "eth_getBlockByNumber",
-        requestType: "batch", itemCount: 100, attempt: 7, reason,
+        requestType: "batch", itemCount: 100, blockSelector: "number", attempt: 7, reason,
+        waitedMilliseconds: 46_500, remainingRetryBudgetMilliseconds: limits.maximumRpcRetryDelayMilliseconds - 46_500,
+        ...(reason === "retry_budget_exceeded" ? { requiredDelayMilliseconds: 48_000 } : {}),
       }]);
+    });
+  }
+});
+
+test("RPC diagnostics report the server wait spent before a second error exhausts the budget", async (t) => {
+  const events = captureDiagnostics(t);
+  let requests = 0;
+  const client = new RpcClient(clientOptions({
+    ...marketDataRpcLimits,
+    fetchImplementation: async () => {
+      requests += 1;
+      return requests === 1
+        ? new Response(null, { status: 520, headers: { "retry-after": "60" } })
+        : new Response(null, { status: 503 });
+    },
+  }));
+  await assert.rejects(client.getBlockHeaders([blockExpectation(1)], 100, headerTimeRange), { httpStatus: 503 });
+  assert.equal(requests, 2);
+  assert.equal(events.find(({ event }) => event === "rpc_http_failure").retryAfterMilliseconds, 60_000);
+  assert.equal(events.find(({ event }) => event === "rpc_request_retried").waitedMilliseconds, 60_000);
+  const skipped = events.find(({ event }) => event === "rpc_request_skipped");
+  assert.deepEqual({
+    reason: skipped.reason, waited: skipped.waitedMilliseconds, remaining: skipped.remainingRetryBudgetMilliseconds,
+    required: skipped.requiredDelayMilliseconds,
+  }, { reason: "retry_budget_exceeded", waited: 60_000, remaining: 0, required: 3000 });
+});
+
+test("RPC diagnostics retain only recognized or unspecified provider hints through retry and exhaustion", async (t) => {
+  const cases = [
+    [-32005, "block range is too wide", "block_range_limit"],
+    [-32005, "logs matched by query exceeds limit of 10", "log_result_limit"],
+    [-32005, "too many requests", "request_rate_or_quota"],
+    [-32005, "rate limit exceeded", "request_rate_or_quota"],
+    [-32005, "rate limit not exceeded; reason unknown", "limit_unspecified"],
+    [-32005, "not rate limited", "limit_unspecified"],
+    [-32005, "a previous request reported rate limit exceeded; the current request is not rate limited", "limit_unspecified"],
+    [-32005, "rate limit not exceeded; rate limit reached", "limit_unspecified"],
+    [-32005, "block range is too wide and rate limit exceeded", "limit_unspecified"],
+    [-32002, "historical state is not available", "historical_data_unavailable"],
+    [-32002, "historical state is not available; request has not timed out", "historical_data_unavailable"],
+    [-32002, "request timed out", "request_timeout"],
+    [-32002, "request has not timed out", "resource_unspecified"],
+    [-32002, "node is not syncing; node is syncing", "resource_unspecified"],
+    [-32002, "temporarily unavailable", "resource_unspecified"],
+  ];
+  for (const [code, message, hint] of cases) {
+    await t.test(hint, async (t) => {
+      const events = captureDiagnostics(t);
+      const secret = "private-response-not-an-error";
+      const requestedBlock = 987654321n;
+      let requests = 0;
+      const client = new RpcClient(clientOptions({
+        url: "https://rpc.example/?token=private-url-key",
+        maximumRpcRetryDelayMilliseconds: 1000,
+        fetchImplementation: async (_url, { body }) => {
+          requests += 1;
+          return Response.json({
+            jsonrpc: "2.0", id: JSON.parse(body).id, error: { code, message: `${message}: ${secret} ${requestedBlock}` },
+          });
+        },
+      }));
+      await assert.rejects(code === -32005 ? client.getLogs(logRequest) : client.getBlock(requestedBlock), {
+        reason: "rpc_error", rpcCode: code,
+      });
+      assert.equal(requests, 2);
+      const results = events.filter(({ event }) => event === "rpc_request_retried" || event === "rpc_request_skipped");
+      assert.equal(results.length, 2);
+      assert.ok(results.every(({ rpcCode, rpcErrorHint, blockSelector }) => (
+        rpcCode === code && rpcErrorHint === hint && blockSelector === (code === -32002 ? "number" : undefined)
+      )));
+      assert.doesNotMatch(JSON.stringify(events), /private-response-not-an-error|987654321|private-url-key|rpc\.example/u);
     });
   }
 });
@@ -640,6 +717,9 @@ test("Retry-After on the last attempt excludes later RPC methods until the exact
       }));
 
       await assert.rejects(client.getLogs(logRequest), { reason: "http_unavailable", httpStatus: 503 });
+      const received = events.find(({ event }) => event === "rpc_http_failure");
+      assert.equal(received.retryAfterMilliseconds, stillBlocked ? undefined : 120_000);
+      if (received.retryAfterKind === "http_date") assert.ok(!JSON.stringify(events).includes(header));
       now = until - 1;
       await assert.rejects(client.verifyChain(4663), { reason: "http_unavailable", httpStatus: 503, rpcMethod: "eth_chainId" });
       assert.deepEqual(sent, [["eth_getLogs", start]]);

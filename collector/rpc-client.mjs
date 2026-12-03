@@ -21,6 +21,72 @@ const historicalDataRpcMethods = new Set([
 ]);
 const fatalUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
 const retryableValidatedReadRpcErrorCodes = new Set([-32603, -32000, -32001, -32002, -32005]);
+const rpcErrorNegation = /(?<![\w-])(?:no|not|never|without|cannot|[a-z]+n['’]t)(?![\w-])/giu;
+const rpcErrorHints = new Map([
+  [-32005, {
+    unknown: "limit_unspecified",
+    patterns: [
+      ["block_range_limit", /\b(?:block range (?:is )?(?:too (?:wide|large)|exceeds)|max(?:imum)? (?:allowed )?block range)\b/iu],
+      ["log_result_limit", /\b(?:logs matched by query exceeds limit|too many (?:logs|results)|log (?:count|result) limit exceeded|query returned more than [0-9]+ (?:logs|results))\b/iu],
+      ["request_rate_or_quota", /\b(?:rate limited|rate limit (?:exceeded|reached)|too many requests|(?:request|compute unit|daily|monthly) quota (?:exceeded|reached))\b/iu],
+    ],
+  }],
+  [-32002, {
+    unknown: "resource_unspecified",
+    patterns: [
+      ["historical_data_unavailable", /\b(?:missing trie node|(?:historical|archive) (?:state|data) (?:is )?(?:unavailable|not available|pruned)|(?:state|history|data) (?:is |has been )?pruned)\b/iu],
+      ["block_unavailable", /\b(?:block (?:not found|unavailable|not available)|unknown block|header not found)\b/iu],
+      ["node_syncing", /\b(?:node|provider|server) (?:is )?(?:still )?syncing\b/iu],
+      ["request_timeout", /\b(?:timed out|timeout)\b/iu],
+    ],
+  }],
+]);
+
+function rpcErrorHint(code, message) {
+  const rules = rpcErrorHints.get(code);
+  if (rules === undefined) return undefined;
+  // Only fixed labels leave this boundary. A hint never changes the RPC disposition.
+  const clauses = message.slice(0, 512).match(/[^.!?;:\r\n]+[.!?]?/gu) ?? [];
+  const hints = new Set();
+  const uncertain = new Set();
+  for (const clause of clauses) {
+    const stripped = clause.replace(rpcErrorNegation, "");
+    const negatedPhrase = stripped === clause ? undefined : stripped.replace(/\s+/gu, " ");
+    for (const [hint, pattern] of rules.patterns) {
+      const match = pattern.exec(clause);
+      if (match === null) {
+        // A denial inside the phrase can hide an otherwise recognized signal.
+        if (negatedPhrase !== undefined && pattern.test(negatedPhrase)) uncertain.add(hint);
+        continue;
+      }
+      // A phrase such as "state not available" describes an error directly.
+      const surrounding = `${clause.slice(0, match.index)} ${clause.slice(match.index + match[0].length)}`;
+      if (clause.endsWith("?") || surrounding !== surrounding.replace(rpcErrorNegation, "")) {
+        uncertain.add(hint);
+      } else {
+        hints.add(hint);
+      }
+    }
+  }
+  const [hint] = hints;
+  return hints.size === 1 && !uncertain.has(hint) ? hint : rules.unknown;
+}
+
+function diagnosticMilliseconds(duration) {
+  if (duration === undefined) return undefined;
+  const milliseconds = roundUpToMilliseconds(duration);
+  return Number.isSafeInteger(milliseconds) ? milliseconds : undefined;
+}
+
+function diagnosticRetryAfterMilliseconds(deadline, receivedAt, utcNow) {
+  if (deadline === undefined) return undefined;
+  try {
+    return diagnosticMilliseconds(remainingRetryNanoseconds(deadline, () => receivedAt, utcNow));
+  } catch {
+    // Observation can fail independently of the deadline used for retry.
+    return undefined;
+  }
+}
 
 function responseRejected(reason, rpcMethod, facts = {}) {
   return new RpcResponseRejectedError(reason, { ...facts, rpcMethod });
@@ -138,7 +204,10 @@ function validateRpcEntry(entry, request, httpStatus) {
     throw responseRejected("log_result_limit_exceeded", request.method);
   }
   const disposition = rpcErrorDisposition(request.method, entry.error.code);
-  const failure = endpointFailure("rpc_error", request.method, { rpcCode: entry.error.code });
+  const failure = endpointFailure("rpc_error", request.method, {
+    rpcCode: entry.error.code,
+    rpcErrorHint: rpcErrorHint(entry.error.code, entry.error.message),
+  });
   if (disposition === "unavailable") return { unavailable: failure };
   if (disposition === "retryable") return { retryable: failure };
   throw responseRejected("rpc_error", request.method, { rpcCode: entry.error.code });
@@ -282,23 +351,36 @@ export class RpcClient {
     const requestFacts = {
       endpointIndex: this.#endpointIndex, rpcMethod, requestType: batch ? "batch" : "single", itemCount: requests.length,
     };
+    if (rpcMethod === rpcMethods.getBlockByNumber) {
+      requestFacts.blockSelector = !batch && requests[0].params[0] === "finalized" ? "finalized" : "number";
+    }
     const requestSpacing = BigInt(this.requestDelayMilliseconds) * nanosecondsPerMillisecond;
     let retryBudget = BigInt(this.maximumRpcRetryDelayMilliseconds) * nanosecondsPerMillisecond;
-    const skipRequest = (attempt, failure, reason) => {
-      emitDiagnostic("rpc_request_skipped", { ...requestFacts, attempt, reason });
+    let waitedForRetry = 0n;
+    let lastFailure;
+    const skipRequest = (attempt, failure, reason, requiredDelay) => {
+      emitDiagnostic("rpc_request_skipped", {
+        ...requestFacts, attempt, reason,
+        rpcCode: failure.rpcCode, rpcErrorHint: failure.rpcErrorHint,
+        waitedMilliseconds: diagnosticMilliseconds(waitedForRetry),
+        remainingRetryBudgetMilliseconds: diagnosticMilliseconds(retryBudget),
+        requiredDelayMilliseconds: diagnosticMilliseconds(requiredDelay),
+      });
       throw endpointUnavailable(failure);
     };
     const requireNextAttempt = (attempt, failure) => {
       const nextAttempt = attempt + 1;
       if (attempt === this.maximumRpcAttempts) skipRequest(nextAttempt, failure, "retry_attempts_exhausted");
+      lastFailure = failure;
       return nextAttempt;
     };
     const waitForRetry = async (attempt, failure, duration) => {
-      if (duration > retryBudget) skipRequest(attempt, failure, "retry_budget_exceeded");
+      if (duration > retryBudget) skipRequest(attempt, failure, "retry_budget_exceeded", duration);
       const started = this.elapsedNow();
       await this.sleep(roundUpToMilliseconds(duration), this.signal);
       this.signal?.throwIfAborted();
       const elapsed = this.elapsedNow() - started;
+      waitedForRetry += elapsed;
       retryBudget -= elapsed < duration ? elapsed : duration;
     };
     const retry = async (attempt, failure) => {
@@ -311,7 +393,7 @@ export class RpcClient {
         const serverWait = remainingRetryNanoseconds(this.#serverRetry?.deadline, this.elapsedNow, this.utcNow);
         if (serverWait > 0n) {
           const failure = endpointFailure("http_unavailable", rpcMethod, { httpStatus: this.#serverRetry.httpStatus });
-          if (attempt === 1) skipRequest(attempt, failure, "retry_deadline_pending");
+          if (attempt === 1) skipRequest(attempt, failure, "retry_deadline_pending", serverWait);
           await waitForRetry(attempt, failure, serverWait);
           continue;
         }
@@ -339,7 +421,11 @@ export class RpcClient {
         } finally {
           countDiagnostic("rpc_http_request_attempts");
           countDiagnostic("rpc_request_item_attempts", requests.length);
-          if (attempt > 1) emitDiagnostic("rpc_request_retried", { ...requestFacts, attempt });
+          if (attempt > 1) emitDiagnostic("rpc_request_retried", {
+            ...requestFacts, attempt,
+            rpcCode: lastFailure?.rpcCode, rpcErrorHint: lastFailure?.rpcErrorHint,
+            waitedMilliseconds: diagnosticMilliseconds(waitedForRetry),
+          });
         }
         response = await pendingResponse;
       } catch (error) {
@@ -349,10 +435,14 @@ export class RpcClient {
       }
       if (!response.ok) {
         const retryable = isRetryableHttpStatus(response.status);
-        const deadline = retryable ? parseRetryAfter(response.headers?.get?.("retry-after"), this.elapsedNow()) : undefined;
+        const retryAfter = retryable ? response.headers?.get?.("retry-after") : undefined;
+        const receivedAt = retryable ? this.elapsedNow() : undefined;
+        const deadline = retryable ? parseRetryAfter(retryAfter, receivedAt) : undefined;
         if (deadline !== undefined) this.#serverRetry = { deadline, httpStatus: response.status };
         emitDiagnostic("rpc_http_failure", {
           ...requestFacts, attempt, httpStatus: response.status, hasRetryDeadline: deadline !== undefined,
+          retryAfterKind: deadline === undefined ? undefined : deadline.elapsedUntil === undefined ? "http_date" : "delta",
+          retryAfterMilliseconds: diagnosticRetryAfterMilliseconds(deadline, receivedAt, this.utcNow),
         });
         await cancelResponseBody(response);
         this.signal?.throwIfAborted();
