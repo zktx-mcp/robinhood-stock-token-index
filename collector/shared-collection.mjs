@@ -312,7 +312,7 @@ function addBoundary(boundaries, boundary) {
   return boundary;
 }
 
-async function prepareEndpoint({ rpc, configuration, state, repair, fixedFinalized }) {
+async function prepareEndpoint({ rpc, configuration, state, repair, fixedFinalized, previousTarget }) {
   const finalized = await fixedFinalizedBlock(rpc, fixedFinalized, configuration.numericChainId);
   const blockIdentities = createBlockIdentities();
   admitBlockIdentity(finalized, blockIdentities);
@@ -328,14 +328,15 @@ async function prepareEndpoint({ rpc, configuration, state, repair, fixedFinaliz
   );
   const minimumBlock = minimumSearchBlock(state);
   const boundaryHeaders = new Set();
-  const targetBoundary = await resolveBoundary(
-    rpc,
-    targetTimestamp,
-    minimumBlock,
-    finalized,
-    blockIdentities,
-    boundaryHeaders,
-  );
+  let targetBoundary;
+  if (previousTarget === undefined) {
+    targetBoundary = await resolveBoundary(rpc, targetTimestamp, minimumBlock, finalized, blockIdentities, boundaryHeaders);
+  } else {
+    targetBoundary = await verifyExactBoundary(rpc, previousTarget, finalized, blockIdentities);
+    admitBlockIdentity(previousTarget.block, blockIdentities);
+    if (previousTarget.previous !== null) admitBlockIdentity(previousTarget.previous, blockIdentities);
+    boundaryHeaders.add(targetBoundary.block);
+  }
   const target = Object.freeze({ blockNumber: targetBoundary.blockNumber, timestamp: targetTimestamp });
   const plan = planSharedCollectionPhase({ configuration, state, target, repair });
   const boundaries = new Map([[targetTimestamp, targetBoundary]]);
@@ -942,6 +943,7 @@ export async function prepareSharedCollectionPhase({
   rpcClients,
   repair = null,
   fixedFinalizedBlock = null,
+  previousPreparation,
   onEndpointFailure,
   signal,
 }) {
@@ -956,12 +958,21 @@ export async function prepareSharedCollectionPhase({
   const fixedFinalized = fixedFinalizedInput(fixedFinalizedBlock);
   const endpoints = Object.freeze([...rpcClients]);
   return tryEndpoints({ rpcClients: endpoints, onEndpointFailure, signal, stage: "preparation" }, async (rpc, endpointIndex, failures) => {
-    let prepared = await prepareEndpoint({ rpc, configuration: inputs.configuration, state: inputs.state, repair, fixedFinalized });
+    const previousTarget = fixedFinalized !== null
+      && previousPreparation?.rpcClients?.[previousPreparation.endpointIndex] === rpc
+      && previousPreparation.preparedPhase.configurationSha256 === inputs.admitted.sha256
+      && sameBlock(fixedFinalized, fixedFinalizedInput(previousPreparation.preparedPhase.finalizedBlock))
+      ? previousPreparation.targetBoundary
+      : undefined;
+    let prepared = await prepareEndpoint({
+      rpc, configuration: inputs.configuration, state: inputs.state, repair, fixedFinalized, previousTarget,
+    });
     const preparedPhase = preparedPhaseOutput(inputs.admitted, prepared, inputs.state);
     return Object.freeze({
       preparedPhase,
       rpcClients: endpoints,
       endpointIndex,
+      targetBoundary: prepared.boundaries.get(prepared.target.timestamp),
       failures: Object.freeze([...failures]),
       takePrepared() {
         if (prepared === null) throw new TypeError("Prepared shared-collection attempt has already been used.");

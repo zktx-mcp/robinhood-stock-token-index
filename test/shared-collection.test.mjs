@@ -462,17 +462,56 @@ test("a prepared phase performs no log read and fixes the target reused by the n
     blockNumber: (originBlock + 15n).toString(),
     timestamp: "2026-08-27T00:15:00.000Z",
   });
-  const second = await prepareSharedCollectionPhase({
+  const next = {
     admittedConfiguration,
     fixedFinalizedBlock: first.preparedPhase.finalizedBlock,
     state: secondState,
     rpcClients: [rpc],
-  });
+  };
+  const searched = await prepareSharedCollectionPhase(next);
+  const searchedTimestamps = [];
+  const blockRequests = [];
+  const findBoundary = rpc.findFirstBlockAtOrAfterTimestamp.bind(rpc);
+  const getBlock = rpc.getBlock.bind(rpc);
+  rpc.findFirstBlockAtOrAfterTimestamp = async (timestamp, ...bounds) => {
+    searchedTimestamps.push(timestamp);
+    return findBoundary(timestamp, ...bounds);
+  };
+  rpc.getBlock = async (selector) => {
+    blockRequests.push(selector);
+    return getBlock(selector);
+  };
+  const second = await prepareSharedCollectionPhase({ ...next, previousPreparation: first });
+  assert.deepEqual(second.preparedPhase, searched.preparedPhase);
+  const targetTimestamp = Date.parse(first.preparedPhase.target.timestamp) / 1_000;
+  assert.ok(!searchedTimestamps.includes(targetTimestamp));
+  assert.ok(blockRequests.includes(originBlock + 19n));
   assert.deepEqual(second.preparedPhase.finalizedBlock, first.preparedPhase.finalizedBlock);
   assert.equal(second.preparedPhase.target.timestamp, first.preparedPhase.target.timestamp);
   assert.equal(second.preparedPhase.work[0].fromTimestamp, "2026-08-27T00:15:00.000Z");
   assert.equal(second.preparedPhase.work[0].untilTimestamp, "2026-08-27T00:20:00.000Z");
   assert.equal(rpc.logRequests.length, 0);
+
+  const otherRpc = new FakeSharedRpc({
+    configuration, originBlock, originTimestamp: "2026-08-27T00:00:00.000Z",
+    finalizedNumber: rpc.finalizedNumber, secondsPerBlock: 60,
+  });
+  const otherSearches = [];
+  const findOtherBoundary = otherRpc.findFirstBlockAtOrAfterTimestamp.bind(otherRpc);
+  otherRpc.findFirstBlockAtOrAfterTimestamp = async (timestamp, ...bounds) => {
+    otherSearches.push(timestamp);
+    return findOtherBoundary(timestamp, ...bounds);
+  };
+  const other = await prepareSharedCollectionPhase({ ...next, previousPreparation: first, rpcClients: [otherRpc] });
+  assert.deepEqual(other.preparedPhase, searched.preparedPhase);
+  assert.ok(otherSearches.includes(targetTimestamp));
+
+  rpc.getBlock = async (selector) => {
+    const block = await getBlock(selector);
+    return selector === originBlock + 19n ? { ...block, hash: marketDataBlockHash(9n) } : block;
+  };
+  await assert.rejects(prepareSharedCollectionPhase({ ...next, previousPreparation: first }),
+    { name: "RpcResponseRejectedError" });
 });
 
 test("a new PoolId exposes the first block of its Initialize minute as sourceFrom", async () => {

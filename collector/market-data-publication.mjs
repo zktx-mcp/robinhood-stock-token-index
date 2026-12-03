@@ -494,7 +494,9 @@ export async function abortMarketDataPublication({ admittedConfiguration, store,
   return Object.freeze({ status: "previous_retained" });
 }
 
-export async function publishMarketDataRecording({ admittedConfiguration, store, maximumBytes, previousSelection = null, recording, signal }) {
+export async function publishMarketDataRecording({
+  admittedConfiguration, store, maximumBytes, previousSelection = null, recording, signal, includeSelection = false,
+}) {
   throwIfCancelled(signal);
   const pending = await store.readMarketDataPublication();
   const previousSelected = await selectedRoot(admittedConfiguration.configuration, store, maximumBytes);
@@ -554,5 +556,9 @@ export async function publishMarketDataRecording({ admittedConfiguration, store,
   await removeAll(store, recording.publicationRecord.supersededAssets, { allowIncomplete: true }, signal);
   throwIfCancelled(signal);
   await store.removeMarketDataAsset(publicationIdentity);
-  return Object.freeze({ root: selected.identity, status: "published" });
+  return Object.freeze({
+    root: selected.identity,
+    status: "published",
+    ...(includeSelection ? { selection: selected } : {}),
+  });
 }
