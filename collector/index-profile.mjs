@@ -21,8 +21,11 @@ const archiveFormats = Object.freeze({
 });
 const admittedProfiles = new WeakSet();
 
+export const standardCollectPhaseLimit = 2;
+
 export function defineIndexProfile({
-  allowPrimaryRpcOverride = false, archiveFormat, chainId, poolManager, primaryRpcUrl, quoteAddress, quoteDecimals, userAgent,
+  allowPrimaryRpcOverride = false, archiveFormat, chainId, currentCatchUpPhaseLimit = standardCollectPhaseLimit,
+  poolManager, primaryRpcUrl, quoteAddress, quoteDecimals, userAgent,
 }) {
   const format = Object.hasOwn(archiveFormats, archiveFormat) ? archiveFormats[archiveFormat] : undefined;
   const chain = typeof chainId === "string" ? /^eip155:([1-9][0-9]*)$/u.exec(chainId) : null;
@@ -32,12 +35,14 @@ export function defineIndexProfile({
     || !isCanonicalAddress(poolManager) || !isCanonicalAddress(quoteAddress)
     || !Number.isSafeInteger(quoteDecimals) || quoteDecimals < 0 || quoteDecimals > 255
     || typeof allowPrimaryRpcOverride !== "boolean"
+    || !Number.isSafeInteger(currentCatchUpPhaseLimit) || currentCatchUpPhaseLimit < standardCollectPhaseLimit
     || typeof userAgent !== "string" || !/^[a-z0-9][a-z0-9-]*$/u.test(userAgent)) {
     throw new Error("Index profile is invalid.");
   }
   const profile = Object.freeze({
     allowPrimaryRpcOverride: primaryRpcUrl === null || allowPrimaryRpcOverride,
     chainId,
+    currentCatchUpPhaseLimit,
     format,
     numericChainId,
     poolManager,

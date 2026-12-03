@@ -16,9 +16,7 @@ import {
 } from "./market-data-publication.mjs";
 import { maximumMarketDataAssetBytes } from "./market-data-assets.mjs";
 import { diagnosticError, emitDiagnostic } from "./diagnostics.mjs";
-
-const standardCollectPhaseLimit = 2;
-const currentCatchUpPhaseLimit = 3;
+import { standardCollectPhaseLimit } from "./index-profile.mjs";
 
 function sameValue(left, right) {
   return canonicalBytes(left).equals(canonicalBytes(right));
@@ -260,6 +258,7 @@ export async function runMarketDataCollectOperation({
     });
   }
 
+  const { currentCatchUpPhaseLimit } = admittedConfiguration.configuration.profile;
   const fixedTarget = preparation.preparedPhase.target;
   const phases = [];
   while (phases.length < currentCatchUpPhaseLimit) {
