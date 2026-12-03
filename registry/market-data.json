@@ -80,6 +80,22 @@
       },
       "symbol": "TSLA"
     },
+    "0x4a0e65a3eccec6dbe60ae065f2e7bb85fae35eea": {
+      "decimals": 18,
+      "initialize": {
+        "blockNumber": "965969",
+        "timestamp": "2026-07-02T00:28:47.000Z"
+      },
+      "poolId": "0xcb6ffbcc84359535c2cc0a5688c0a76520ea6e0a4820fddd3ac8d7880e576370",
+      "poolKey": {
+        "currency0": "0x4a0e65a3eccec6dbe60ae065f2e7bb85fae35eea",
+        "currency1": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+        "fee": 10000,
+        "hooks": "0x0000000000000000000000000000000000000000",
+        "tickSpacing": 200
+      },
+      "symbol": "SPCX"
+    },
     "0x86923f96303d656e4aa86d9d42d1e57ad2023fdc": {
       "decimals": 18,
       "initialize": {
@@ -176,6 +192,22 @@
       },
       "symbol": "META"
     },
+    "0xc9a981fee1f9dec688bb123ccdecc63d0debfc4e": {
+      "decimals": 18,
+      "initialize": {
+        "blockNumber": "44867864",
+        "timestamp": "2026-08-24T12:31:17.000Z"
+      },
+      "poolId": "0xfe281bbfa9aa658c1aa9c2ad1b0c62c4286f96c7cb1074296b54e869935a7a3a",
+      "poolKey": {
+        "currency0": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+        "currency1": "0xc9a981fee1f9dec688bb123ccdecc63d0debfc4e",
+        "fee": 8388608,
+        "hooks": "0xb608a78761f179f7c56f15e7d13921b92f00a080",
+        "tickSpacing": 10
+      },
+      "symbol": "GLD"
+    },
     "0xd0601ce157db5bdc3162bbac2a2c8af5320d9eec": {
       "decimals": 18,
       "initialize": {
@@ -223,6 +255,22 @@
         "tickSpacing": 60
       },
       "symbol": "MSFT"
+    },
+    "0xec262a75e413fafd0df80480274532c79d42da09": {
+      "decimals": 18,
+      "initialize": {
+        "blockNumber": "45455109",
+        "timestamp": "2026-08-25T04:51:53.000Z"
+      },
+      "poolId": "0x319bac87e616a89e241c10aeb8afd4892a852cdd8b373cd9765ecddc40b87cfe",
+      "poolKey": {
+        "currency0": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+        "currency1": "0xec262a75e413fafd0df80480274532c79d42da09",
+        "fee": 2500,
+        "hooks": "0x0000000000000000000000000000000000000000",
+        "tickSpacing": 25
+      },
+      "symbol": "MSTR"
     },
     "0xff080c8ce2e5feadaca0da81314ae59d232d4afd": {
       "decimals": 18,
