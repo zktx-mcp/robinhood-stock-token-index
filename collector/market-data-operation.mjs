@@ -38,7 +38,7 @@ function requireReplayPlan(preparedPhase, publicationRecord) {
   ) throw new Error("Prepared phase differs from the pending publication replay.");
 }
 
-async function preparePhase({
+function preparePhase({
   admittedConfiguration,
   fixedFinalizedBlock = null,
   onEndpointFailure,
@@ -48,7 +48,7 @@ async function preparePhase({
   selected,
   signal,
 }) {
-  return (await prepareSharedPhase({
+  return prepareSharedPhase({
     admittedConfiguration,
     fixedFinalizedBlock,
     onEndpointFailure,
@@ -56,15 +56,16 @@ async function preparePhase({
     rpcClients,
     signal,
     state: selected?.projection ?? null,
-  })).preparedPhase;
+  });
 }
 
 async function executeDurablePhase(input) {
   const started = Date.now();
+  const { preparedPhase } = input.preparation;
   const facts = {
-    phase: input.preparedPhase.phase,
+    phase: preparedPhase.phase,
     previousSequence: input.selected?.root.publicationSequence ?? null,
-    ranges: input.preparedPhase.ranges?.length ?? 0,
+    ranges: preparedPhase.ranges?.length ?? 0,
     replay: input.pendingPublicationRecord !== null,
   };
   emitDiagnostic("phase_started", facts);
@@ -83,19 +84,18 @@ async function executeDurablePhaseOnce({
   executeSharedPhase,
   onEndpointFailure,
   pendingPublicationRecord,
-  preparedPhase,
-  rpcClients,
+  preparation,
   selected,
   signal,
   store,
 }) {
   signal?.throwIfAborted();
+  const { preparedPhase } = preparation;
   if (preparedPhase.phase === "idle") return Object.freeze({ phase: "idle", status: "idle" });
   const completed = await executeSharedPhase({
     admittedConfiguration,
     onEndpointFailure,
-    preparedPhase,
-    rpcClients,
+    preparation,
     signal,
     state: selected?.projection ?? null,
   });
@@ -173,13 +173,13 @@ export async function runMarketDataCollectOperation({
   });
   emitDiagnostic("recovery_finished", { status: recovery.status, pendingPhase: recovery.publicationRecord?.phase ?? null });
   let selected = await reader(admittedConfiguration, store).selection();
-  let prepared;
+  let preparation;
   let pendingPublicationRecord = null;
 
   if (recovery.status === "replay_required") {
     const record = recovery.publicationRecord;
     if (record.phase === "current") {
-      prepared = await preparePhase({
+      preparation = await preparePhase({
         admittedConfiguration,
         fixedFinalizedBlock: record.finalizedBlock,
         onEndpointFailure,
@@ -188,7 +188,7 @@ export async function runMarketDataCollectOperation({
         selected,
         signal,
       });
-      requireReplayPlan(prepared, record);
+      requireReplayPlan(preparation.preparedPhase, record);
       pendingPublicationRecord = record;
     } else {
       const currentCandidate = await preparePhase({
@@ -199,8 +199,8 @@ export async function runMarketDataCollectOperation({
         selected,
         signal,
       });
-      if (record.phase === "history" && currentCandidate.phase !== "current") {
-        prepared = await preparePhase({
+      if (record.phase === "history" && currentCandidate.preparedPhase.phase !== "current") {
+        preparation = await preparePhase({
           admittedConfiguration,
           fixedFinalizedBlock: record.finalizedBlock,
           onEndpointFailure,
@@ -209,21 +209,25 @@ export async function runMarketDataCollectOperation({
           selected,
           signal,
         });
-        requireReplayPlan(prepared, record);
+        requireReplayPlan(preparation.preparedPhase, record);
         pendingPublicationRecord = record;
       } else {
-        await abortMarketDataPublication({
+        recovery = await abortMarketDataPublication({
           admittedConfiguration,
           maximumBytes: maximumMarketDataAssetBytes,
           signal,
           store,
         });
-        recovery = Object.freeze({ status: "previous_retained" });
-        prepared = currentCandidate;
+        if (recovery.status === "previous_retained") {
+          preparation = currentCandidate;
+        } else {
+          selected = await reader(admittedConfiguration, store).selection();
+        }
       }
     }
-  } else {
-    prepared = await preparePhase({
+  }
+  if (preparation === undefined) {
+    preparation = await preparePhase({
       admittedConfiguration,
       onEndpointFailure,
       prepareSharedPhase,
@@ -239,8 +243,7 @@ export async function runMarketDataCollectOperation({
     executeSharedPhase,
     onEndpointFailure,
     pendingPublicationRecord,
-    preparedPhase: prepared,
-    rpcClients,
+    preparation,
     selected,
     signal,
     store,
@@ -249,7 +252,7 @@ export async function runMarketDataCollectOperation({
   if (first.status !== "published") return Object.freeze({ phases: Object.freeze(phases), recovery });
 
   selected = await reader(admittedConfiguration, store).selection();
-  const secondPrepared = await preparePhase({
+  const secondPreparation = await preparePhase({
     admittedConfiguration,
     fixedFinalizedBlock: first.finalizedBlock,
     onEndpointFailure,
@@ -263,8 +266,7 @@ export async function runMarketDataCollectOperation({
     executeSharedPhase,
     onEndpointFailure,
     pendingPublicationRecord: null,
-    preparedPhase: secondPrepared,
-    rpcClients,
+    preparation: secondPreparation,
     selected,
     signal,
     store,
@@ -300,7 +302,7 @@ export async function runMarketDataRepairOperation({
   const selected = await reader(admittedConfiguration, store).selection();
   if (selected === null) throw new Error("Repair requires selected market data.");
   const pendingPublicationRecord = recovery.status === "replay_required" ? recovery.publicationRecord : null;
-  const prepared = await preparePhase({
+  const preparation = await preparePhase({
     admittedConfiguration,
     fixedFinalizedBlock: pendingPublicationRecord?.finalizedBlock,
     onEndpointFailure,
@@ -310,15 +312,15 @@ export async function runMarketDataRepairOperation({
     selected,
     signal,
   });
-  if (prepared.phase !== "repair") throw new Error("Prepared repair phase is invalid.");
-  if (pendingPublicationRecord !== null) requireReplayPlan(prepared, pendingPublicationRecord);
+  const { preparedPhase } = preparation;
+  if (preparedPhase.phase !== "repair") throw new Error("Prepared repair phase is invalid.");
+  if (pendingPublicationRecord !== null) requireReplayPlan(preparedPhase, pendingPublicationRecord);
   const phase = await executeDurablePhase({
     admittedConfiguration,
     executeSharedPhase,
     onEndpointFailure,
     pendingPublicationRecord,
-    preparedPhase: prepared,
-    rpcClients,
+    preparation,
     selected,
     signal,
     store,

@@ -607,8 +607,8 @@ test("the operation owner independently regenerates and resumes a pending curren
   let prepareCalls = 0;
   const result = await runMarketDataCollectOperation({
     admittedConfiguration: initial.admittedConfiguration,
-    executeSharedPhase: async ({ preparedPhase }) => {
-      assert.deepEqual(preparedPhase, initial.preparedPhase);
+    executeSharedPhase: async ({ preparation }) => {
+      assert.deepEqual(preparation.preparedPhase, initial.preparedPhase);
       return { result: initial.collectionResult, selectedEndpointIndex: 0 };
     },
     prepareSharedPhase: async ({ fixedFinalizedBlock }) => {

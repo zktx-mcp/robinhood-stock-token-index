@@ -893,37 +893,26 @@ function repairFromPreparedPhase(preparedPhase) {
   };
 }
 
-async function prepareWithEndpoints({
-  admitted,
-  configuration,
-  state,
-  repair,
-  fixedFinalized,
+async function tryEndpoints({
   rpcClients,
   onEndpointFailure,
   signal,
-}) {
-  const failures = [];
-  for (let endpointIndex = 0; endpointIndex < rpcClients.length; endpointIndex += 1) {
+  stage,
+  phase,
+  firstEndpointIndex = 0,
+  previousFailures = [],
+}, attempt) {
+  const failures = [...previousFailures];
+  for (let endpointIndex = firstEndpointIndex; endpointIndex < rpcClients.length; endpointIndex += 1) {
     signal?.throwIfAborted();
-    if (endpointIndex > 0) emitDiagnostic("rpc_fallback_started", { stage: "preparation", endpointIndex });
+    if (endpointIndex > firstEndpointIndex) emitDiagnostic("rpc_fallback_started", { stage, phase, endpointIndex });
     try {
-      const prepared = await prepareEndpoint({
-        rpc: rpcClients[endpointIndex],
-        configuration,
-        state,
-        repair,
-        fixedFinalized,
-      });
-      return Object.freeze({
-        prepared,
-        preparedPhase: preparedPhaseOutput(admitted, prepared, state),
-      });
+      return await attempt(rpcClients[endpointIndex], endpointIndex, failures);
     } catch (error) {
       if (!(error instanceof RpcEndpointUnavailableError)) throw error;
       const failure = endpointFailure(error, endpointIndex);
       failures.push(failure);
-      emitDiagnostic("rpc_endpoint_unavailable", { stage: "preparation", ...failure });
+      emitDiagnostic("rpc_endpoint_unavailable", { stage, phase, ...failure });
       onEndpointFailure?.(failure);
     }
   }
@@ -947,25 +936,34 @@ export async function prepareSharedCollectionPhase({
     signal,
   });
   if (repair !== null) validateSharedCollectionRepair(repair, inputs.state);
-  const prepared = await prepareWithEndpoints({
-    ...inputs,
-    repair,
-    fixedFinalized: fixedFinalizedInput(fixedFinalizedBlock),
-    rpcClients,
-    onEndpointFailure,
-    signal,
+  const fixedFinalized = fixedFinalizedInput(fixedFinalizedBlock);
+  const endpoints = Object.freeze([...rpcClients]);
+  return tryEndpoints({ rpcClients: endpoints, onEndpointFailure, signal, stage: "preparation" }, async (rpc, endpointIndex, failures) => {
+    let prepared = await prepareEndpoint({ rpc, configuration: inputs.configuration, state: inputs.state, repair, fixedFinalized });
+    const preparedPhase = preparedPhaseOutput(inputs.admitted, prepared, inputs.state);
+    return Object.freeze({
+      preparedPhase,
+      rpcClients: endpoints,
+      endpointIndex,
+      failures: Object.freeze([...failures]),
+      takePrepared() {
+        if (prepared === null) throw new TypeError("Prepared shared-collection attempt has already been used.");
+        const attempt = prepared;
+        prepared = null;
+        return attempt;
+      },
+    });
   });
-  return Object.freeze({ preparedPhase: prepared.preparedPhase });
 }
 
 export async function executeSharedCollectionPhase({
   admittedConfiguration,
   state: stateValue,
-  preparedPhase,
-  rpcClients,
+  preparation,
   onEndpointFailure,
   signal,
 }) {
+  const { preparedPhase, rpcClients, endpointIndex: firstEndpointIndex, failures: previousFailures } = preparation;
   const inputs = sharedCollectionInputs({
     admittedConfiguration,
     state: stateValue,
@@ -985,32 +983,31 @@ export async function executeSharedCollectionPhase({
   if (repair !== null) validateSharedCollectionRepair(repair, inputs.state);
   const fixedFinalized = fixedFinalizedInput(preparedPhase?.finalizedBlock ?? null);
   if (fixedFinalized === null) throw new TypeError("Prepared shared-collection phase is invalid.");
-  const failures = [];
-  for (let endpointIndex = 0; endpointIndex < rpcClients.length; endpointIndex += 1) {
-    signal?.throwIfAborted();
-    if (endpointIndex > 0) emitDiagnostic("rpc_fallback_started", { stage: "collection", phase: preparedPhase.phase, endpointIndex });
-    try {
-      const prepared = await prepareEndpoint({
-        rpc: rpcClients[endpointIndex],
-        configuration: inputs.configuration,
-        state: inputs.state,
-        repair,
-        fixedFinalized,
-      });
-      const reproducedPhase = preparedPhaseOutput(inputs.admitted, prepared, inputs.state);
+  const { configuration, state } = inputs;
+  return tryEndpoints({
+    rpcClients,
+    onEndpointFailure,
+    signal,
+    stage: "collection",
+    phase: preparedPhase.phase,
+    firstEndpointIndex,
+    previousFailures,
+  }, async (rpc, endpointIndex) => {
+    let prepared;
+    if (endpointIndex === firstEndpointIndex) {
+      prepared = preparation.takePrepared();
+    } else {
+      prepared = await prepareEndpoint({ rpc, configuration, state, repair, fixedFinalized });
+      const reproducedPhase = preparedPhaseOutput(inputs.admitted, prepared, state);
       if (canonicalJson(reproducedPhase) !== canonicalJson(preparedPhase)) {
         throw rejectRpc("finalized_boundary_mismatch", rpcMethods.getBlockByNumber);
       }
-      const collected = prepared.plan.phase === "idle"
-        ? Object.freeze({ bases: Object.freeze([]), ranges: Object.freeze([]) })
-        : await collectPrepared({
-          rpc: rpcClients[endpointIndex],
-          prepared,
-          configuration: inputs.configuration,
-          state: inputs.state,
-          signal,
-        });
-      const result = Object.freeze({
+    }
+    const collected = prepared.plan.phase === "idle"
+      ? Object.freeze({ bases: Object.freeze([]), ranges: Object.freeze([]) })
+      : await collectPrepared({ rpc, prepared, configuration, state, signal });
+    return Object.freeze({
+      result: Object.freeze({
         status: "collected",
         phase: prepared.plan.phase,
         configurationSha256: inputs.admitted.sha256,
@@ -1018,18 +1015,8 @@ export async function executeSharedCollectionPhase({
         target: prepared.target,
         ranges: collected.ranges,
         bases: collected.bases,
-      });
-      return Object.freeze({
-        result,
-        selectedEndpointIndex: endpointIndex,
-      });
-    } catch (error) {
-      if (!(error instanceof RpcEndpointUnavailableError)) throw error;
-      const failure = endpointFailure(error, endpointIndex);
-      failures.push(failure);
-      emitDiagnostic("rpc_endpoint_unavailable", { stage: "collection", phase: preparedPhase.phase, ...failure });
-      onEndpointFailure?.(failure);
-    }
-  }
-  throw new SharedCollectionUnavailableError(failures);
+      }),
+      selectedEndpointIndex: endpointIndex,
+    });
+  });
 }

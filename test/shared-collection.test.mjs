@@ -60,11 +60,8 @@ function stateFor(configuration, bases, currentUntil, histories = {}) {
 }
 
 async function collectSharedPhase(inputs) {
-  const prepared = await prepareSharedCollectionPhase(inputs);
-  return executeSharedCollectionPhase({
-    ...inputs,
-    preparedPhase: prepared.preparedPhase,
-  });
+  const preparation = await prepareSharedCollectionPhase(inputs);
+  return executeSharedCollectionPhase({ ...inputs, preparation });
 }
 
 const capacityOriginBlock = 50_000_000n;
@@ -186,7 +183,7 @@ test("capacity division sends a strictly smaller physical filter even with spars
   }
 });
 
-test("header transfers are shared within one endpoint execution and fetched anew in the next", async () => {
+test("preparation and collection share header transfers only within the same phase", async () => {
   const admittedConfiguration = await loadRobinhoodFixtureConfiguration();
   const { configuration } = admittedConfiguration;
   const blockTimes = Array.from({ length: 301 }, (_, offset) => offset * 3);
@@ -199,13 +196,17 @@ test("header transfers are shared within one endpoint execution and fetched anew
   const inputs = { admittedConfiguration, state: capacityState(configuration) };
   const unrestricted = await collectSharedPhase({ ...inputs, rpcClients: [control.rpc] });
   const executeInputs = { ...inputs, rpcClients: [capped.rpc] };
-  const { preparedPhase } = await prepareSharedCollectionPhase(executeInputs);
   const executions = [];
   for (let attempt = 0; attempt < 2; attempt += 1) {
     capped.blockRequests.length = 0;
-    const result = await executeSharedCollectionPhase({ ...executeInputs, preparedPhase });
+    const preparation = await prepareSharedCollectionPhase(executeInputs);
+    const preparedNumbers = new Set(capped.blockRequests.map(({ number }) => number));
+    const preparedRequestCount = capped.blockRequests.length;
+    const result = await executeSharedCollectionPhase({ ...executeInputs, preparation });
     assert.deepEqual(result, unrestricted);
-    assert.ok(capped.blockRequests.some(({ selector }) => selector === "finalized"));
+    assert.equal(capped.blockRequests.filter(({ selector }) => selector === "finalized").length, 1);
+    assert.ok(capped.blockRequests.length > preparedRequestCount);
+    assert.ok(capped.blockRequests.slice(preparedRequestCount).every(({ number }) => !preparedNumbers.has(number)));
     const numbers = capped.blockRequests.map(({ number }) => number);
     assert.ok(numbers.includes(capacityOriginBlock));
     assert.ok(numbers.includes(capacityOriginBlock + 300n));
@@ -571,15 +572,14 @@ test("execution rejects a different prior state even when it produces the same w
     = pool.historyFrom.blockNumber;
   changedState.baseCurrencies[base.baseCurrencyAddress].poolPeriods[0].fromTimestamp
     = pool.historyFrom.timestamp;
-  const prepared = await prepareSharedCollectionPhase({
+  const preparation = await prepareSharedCollectionPhase({
     admittedConfiguration,
     rpcClients: [rpc],
     state: preparedState,
   });
   await assert.rejects(executeSharedCollectionPhase({
     admittedConfiguration,
-    preparedPhase: prepared.preparedPhase,
-    rpcClients: [rpc],
+    preparation,
     state: changedState,
   }), /Prepared shared-collection input identity changed/);
   assert.equal(rpc.logRequests.length, 0);
@@ -673,7 +673,7 @@ test("repair rejects a block that is not the first block at its timestamp bounda
   assert.equal(rpc.logRequests.length, 0);
 });
 
-test("an endpoint behind the selected current boundary falls back before planning", async () => {
+test("collection continues on the endpoint that completed preparation", async () => {
   const admittedConfiguration = await loadRobinhoodFixtureConfiguration();
   const { configuration } = admittedConfiguration;
   const originBlock = 50_000_000n;
@@ -693,18 +693,33 @@ test("an endpoint behind the selected current boundary falls back before plannin
     configuration,
     originBlock,
     originTimestamp: "2026-08-27T00:00:00.000Z",
-    finalizedNumber: originBlock + 15n,
+    finalizedNumber: originBlock + 30n,
     secondsPerBlock: 60,
   });
+  const preparations = [0, 0];
+  for (const [index, rpc] of [primary, fallback].entries()) {
+    const verifyChain = rpc.verifyChain.bind(rpc);
+    rpc.verifyChain = async (chainId) => {
+      preparations[index] += 1;
+      await verifyChain(chainId);
+    };
+  }
   const failures = [];
-  const prepared = await prepareSharedCollectionPhase({
+  const inputs = {
     admittedConfiguration,
     onEndpointFailure: (failure) => failures.push(failure),
     rpcClients: [primary, fallback],
     state,
-  });
+  };
+  const preparation = await prepareSharedCollectionPhase(inputs);
+  assert.deepEqual(preparations, [1, 1]);
+  const collected = await executeSharedCollectionPhase({ ...inputs, preparation });
+  assert.equal(collected.selectedEndpointIndex, 1);
+  assert.deepEqual(preparations, [1, 1]);
   assert.equal(failures.length, 1);
   assert.equal(failures[0].reason, "required_resource_unavailable");
+  assert.equal(primary.logRequests.length, 0);
+  assert.equal(fallback.logRequests.length, 1);
 });
 
 test("malformed duplicate Swap identity remains fatal", async () => {
