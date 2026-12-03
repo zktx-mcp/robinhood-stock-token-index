@@ -17,6 +17,9 @@ import {
 import { maximumMarketDataAssetBytes } from "./market-data-assets.mjs";
 import { diagnosticError, emitDiagnostic } from "./diagnostics.mjs";
 
+const standardCollectPhaseLimit = 2;
+const currentCatchUpPhaseLimit = 4;
+
 function sameValue(left, right) {
   return canonicalBytes(left).equals(canonicalBytes(right));
 }
@@ -240,41 +243,38 @@ export async function runMarketDataCollectOperation({
     });
   }
 
+  const fixedTarget = preparation.preparedPhase.target;
   const phases = [];
-  const first = await executeDurablePhase({
-    admittedConfiguration,
-    executeSharedPhase,
-    onEndpointFailure,
-    pendingPublicationRecord,
-    preparation,
-    selected,
-    signal,
-    store,
-  });
-  phases.push(first);
-  if (first.status !== "published") return Object.freeze({ phases: Object.freeze(phases), recovery });
+  while (phases.length < currentCatchUpPhaseLimit) {
+    const phase = await executeDurablePhase({
+      admittedConfiguration,
+      executeSharedPhase,
+      onEndpointFailure,
+      pendingPublicationRecord,
+      preparation,
+      selected,
+      signal,
+      store,
+    });
+    phases.push(phase);
+    if (phase.status !== "published" || phases.length === currentCatchUpPhaseLimit) break;
 
-  selected = await reader(admittedConfiguration, store).selection();
-  const secondPreparation = await preparePhase({
-    admittedConfiguration,
-    fixedFinalizedBlock: first.finalizedBlock,
-    onEndpointFailure,
-    prepareSharedPhase,
-    rpcClients,
-    selected,
-    signal,
-  });
-  const second = await executeDurablePhase({
-    admittedConfiguration,
-    executeSharedPhase,
-    onEndpointFailure,
-    pendingPublicationRecord: null,
-    preparation: secondPreparation,
-    selected,
-    signal,
-    store,
-  });
-  phases.push(second);
+    const currentOnly = phases.length >= standardCollectPhaseLimit;
+    if (currentOnly && phase.phase !== "current") break;
+    selected = await reader(admittedConfiguration, store).selection();
+    if (currentOnly && (selected === null || selected.root.currentUntil.timestamp >= fixedTarget.timestamp)) break;
+
+    preparation = await preparePhase({
+      admittedConfiguration,
+      fixedFinalizedBlock: phases[0].finalizedBlock,
+      onEndpointFailure,
+      prepareSharedPhase,
+      rpcClients,
+      selected,
+      signal,
+    });
+    pendingPublicationRecord = null;
+  }
   return Object.freeze({ phases: Object.freeze(phases), recovery });
 }
 

@@ -176,9 +176,10 @@ INDEX_RPC_FALLBACK_URL_0
 INDEX_RPC_FALLBACK_URL_1
 ```
 
-One collect command runs at most two independently durable phases against one
-fixed finalized block. Current work precedes history. A failure of the second
-phase cannot discard a root selected by the first.
+One collect command fixes one finalized block. It can temporarily publish up
+to four independently durable slices of up to 15 minutes while catching up.
+The third and fourth phases require a remaining current gap. Current work
+precedes history, and a later failure preserves the last selected root.
 
 Verify one complete selected root:
 
