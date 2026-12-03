@@ -96,6 +96,22 @@
       },
       "symbol": "AMD"
     },
+    "0x894e1ec2d74ffe5aef8dc8a9e84686accb964f2a": {
+      "decimals": 18,
+      "initialize": {
+        "blockNumber": "7080022",
+        "timestamp": "2026-07-11T16:17:29.000Z"
+      },
+      "poolId": "0xee430ee1003e1985e1828a01b9a20dad67ad4302994fe2abb4a173de4ac54623",
+      "poolKey": {
+        "currency0": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+        "currency1": "0x894e1ec2d74ffe5aef8dc8a9e84686accb964f2a",
+        "fee": 10000,
+        "hooks": "0x0000000000000000000000000000000000000000",
+        "tickSpacing": 200
+      },
+      "symbol": "PLTR"
+    },
     "0xaf3d76f1834a1d425780943c99ea8a608f8a93f9": {
       "decimals": 18,
       "initialize": {
@@ -127,6 +143,22 @@
         "tickSpacing": 400
       },
       "symbol": "ORCL"
+    },
+    "0xbbb6c29bcc3a1028a2b54310df73f4f7a3bcb373": {
+      "decimals": 18,
+      "initialize": {
+        "blockNumber": "118257070",
+        "timestamp": "2026-11-19T13:37:18.000Z"
+      },
+      "poolId": "0x2f7a8107d478db53f870fbd973b95cf7ad6baeb7ed5d9bf3a04927e1700d7988",
+      "poolKey": {
+        "currency0": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+        "currency1": "0xbbb6c29bcc3a1028a2b54310df73f4f7a3bcb373",
+        "fee": 2500,
+        "hooks": "0x0000000000000000000000000000000000000000",
+        "tickSpacing": 25
+      },
+      "symbol": "ANT"
     },
     "0xc0d6457c16cc70d6790dd43521c899c87ce02f35": {
       "decimals": 18,
