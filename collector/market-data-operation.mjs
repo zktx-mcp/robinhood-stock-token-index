@@ -69,18 +69,20 @@ async function executeDurablePhase(input) {
     replay: input.pendingPublicationRecord !== null,
   };
   emitDiagnostic("phase_started", facts);
+  const collectionAttempts = [];
   try {
-    const result = await executeDurablePhaseOnce(input);
-    emitDiagnostic("phase_finished", { ...facts, durationMilliseconds: Date.now() - started, status: result.status });
+    const result = await executeDurablePhaseOnce({ ...input, collectionAttempts });
+    emitDiagnostic("phase_finished", { ...facts, collectionAttempts, durationMilliseconds: Date.now() - started, status: result.status });
     return result;
   } catch (error) {
-    emitDiagnostic("phase_failed", { ...facts, durationMilliseconds: Date.now() - started, error: diagnosticError(error) });
+    emitDiagnostic("phase_failed", { ...facts, collectionAttempts, durationMilliseconds: Date.now() - started, error: diagnosticError(error) });
     throw error;
   }
 }
 
 async function executeDurablePhaseOnce({
   admittedConfiguration,
+  collectionAttempts,
   executeSharedPhase,
   onEndpointFailure,
   pendingPublicationRecord,
@@ -94,6 +96,7 @@ async function executeDurablePhaseOnce({
   if (preparedPhase.phase === "idle") return Object.freeze({ phase: "idle", status: "idle" });
   const completed = await executeSharedPhase({
     admittedConfiguration,
+    collectionAttempts,
     onEndpointFailure,
     preparation,
     signal,

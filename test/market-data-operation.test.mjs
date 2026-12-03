@@ -108,6 +108,7 @@ test("publication is identical after splitting a server log count or decoded res
       const [first, second] = configuration.bases;
       const logs = [
         swap(first),
+        swap(first, { logIndex: 1 }),
         swap(first, { blockNumber: originBlock + 37n, quoteAmountRaw: 2_000_000n }),
         swap(second, { blockNumber: originBlock + 44n }),
       ];
@@ -119,6 +120,9 @@ test("publication is identical after splitting a server log count or decoded res
         }
         return Response.json({ ...envelope, result: results });
       }, { maximumResponseBytes });
+      const events = [];
+      setDiagnosticSink((line) => events.push(JSON.parse(line.slice("market_data_diagnostic ".length))));
+      t.after(() => setDiagnosticSink(null));
       const result = await runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [rpc], store });
       assert.equal(result.phases[0].phase, "current");
       assert.equal(result.phases[0].status, "published");
@@ -130,6 +134,19 @@ test("publication is identical after splitting a server log count or decoded res
         { ...whole, fromBlock: originBlock + 37n },
       ];
       assert.deepEqual(currentRequests, expected);
+      const summaries = events.filter(({ event, phase }) => event === "phase_finished" && phase === "current");
+      assert.equal(summaries.length, 1);
+      const fetchedHeaders = mode === "undivided" ? 2 : 1;
+      assert.deepEqual(summaries[0].collectionAttempts, [{
+        endpointIndex: 0,
+        completed: true,
+        plannedBlocks: "15",
+        plannedMinutes: 15,
+        verifiedSwaps: 4,
+        swapBlocks: 3,
+        fetchedSwapHeaders: fetchedHeaders,
+        reusedSwapHeaders: 3 - fetchedHeaders,
+      }]);
       const reader = makeReader();
       const selected = await reader.selection();
       assert.equal(selected.root.currentUntil.timestamp, "2026-08-27T00:45:00.000Z");
@@ -179,6 +196,9 @@ test("a server log limit after an admitted child restarts the phase only on elig
         admittedConfiguration, rpcClients, store, onEndpointFailure: (failure) => failures.push(failure),
       });
       const parent = { fromBlock: originBlock + 30n, toBlock: originBlock + 44n, poolIds: configuration.poolIds };
+      const attemptCounts = {
+        plannedBlocks: "15", plannedMinutes: 15, verifiedSwaps: 1, swapBlocks: 1, fetchedSwapHeaders: 1, reusedSwapHeaders: 0,
+      };
       if (mode === "healthy fallback") {
         const result = await collect();
         assert.equal(result.phases[0].selectedEndpointIndex, 1);
@@ -191,6 +211,11 @@ test("a server log limit after an admitted child restarts the phase only on elig
         assert.equal(candles.length, 1);
         assert.equal(candles[0].intervalStart, "2026-08-27T00:39:00.000Z");
         assert.deepEqual(candles[0].open, { numerator: "4", denominator: "1" });
+        const { collectionAttempts } = events.find(({ event, phase }) => event === "phase_finished" && phase === "current");
+        assert.deepEqual(collectionAttempts, [
+          { ...attemptCounts, endpointIndex: 0, completed: false },
+          { ...attemptCounts, endpointIndex: 1, completed: true },
+        ]);
       } else {
         fallback.verifyChain = async () => assert.fail("Collection cannot fall back for this failure.");
         store.writeMarketDataAsset = async () => assert.fail("The failed phase cannot write.");
@@ -201,6 +226,8 @@ test("a server log limit after an admitted child restarts the phase only on elig
           "terminal byte limit": "capacity_exceeded",
         };
         await assert.rejects(collect, { reason: expected[mode] });
+        const { collectionAttempts } = events.find(({ event }) => event === "phase_failed");
+        assert.deepEqual(collectionAttempts, [{ ...attemptCounts, endpointIndex: 0, completed: false }]);
         assert.deepEqual((await makeReader().selectedRoot()).identity, previous);
         assert.equal((await store.readMarketDataPublication()).status, "absent");
       }

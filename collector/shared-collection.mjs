@@ -590,6 +590,7 @@ async function collectCapacityPages({ rpc, range, poolIds, blockByNumber, resolv
 
 function createPageAdmission({
   accumulators,
+  collectionAttempt,
   configuration,
   prepared,
   rpc,
@@ -599,6 +600,7 @@ function createPageAdmission({
 }) {
   return {
     accumulators,
+    collectionAttempt,
     configuration,
     identities: createSwapPositionIdentities(),
     prepared,
@@ -642,6 +644,7 @@ function requireBlockLogOrder(blocks) {
 
 async function admitPage(page, state) {
   state.signal?.throwIfAborted();
+  const previousBlockCount = state.positionsByBlock.size;
   const admitted = admitRpc(rpcMethods.getLogs, () => page.rawLogs.map((log) => (
     admitSwapLog(log, {
       poolManager: state.configuration.poolManager,
@@ -729,6 +732,12 @@ async function admitPage(page, state) {
       trade: decoded.trade,
     }]));
   }
+  // Count a block at its first fully validated Swap page, including across PoolId splits.
+  const newSwapBlocks = state.positionsByBlock.size - previousBlockCount;
+  state.collectionAttempt.verifiedSwaps += decodedEntries.length;
+  state.collectionAttempt.swapBlocks += newSwapBlocks;
+  state.collectionAttempt.fetchedSwapHeaders += expectations.size;
+  state.collectionAttempt.reusedSwapHeaders += newSwapBlocks - expectations.size;
 }
 
 async function collectPrepared({
@@ -737,9 +746,16 @@ async function collectPrepared({
   configuration,
   state,
   signal,
+  collectionAttempt,
 }) {
   const sources = poolSources(configuration, state);
   const ranges = exactRanges(prepared);
+  let plannedBlocks = 0n;
+  for (const { fromBlock, untilBlock, fromTimestamp, untilTimestamp } of ranges) {
+    plannedBlocks += BigInt(untilBlock) - BigInt(fromBlock);
+    collectionAttempt.plannedMinutes += (Date.parse(untilTimestamp) - Date.parse(fromTimestamp)) / 60_000;
+  }
+  collectionAttempt.plannedBlocks = plannedBlocks.toString();
   const accumulators = new Map();
   const workByPoolId = new Map();
   for (const poolId of new Set(prepared.plan.work.map((entry) => entry.poolId))) {
@@ -757,6 +773,7 @@ async function collectPrepared({
   }
   const pageAdmission = createPageAdmission({
     accumulators,
+    collectionAttempt,
     configuration,
     prepared,
     rpc,
@@ -960,6 +977,7 @@ export async function executeSharedCollectionPhase({
   admittedConfiguration,
   state: stateValue,
   preparation,
+  collectionAttempts,
   onEndpointFailure,
   signal,
 }) {
@@ -1003,9 +1021,21 @@ export async function executeSharedCollectionPhase({
         throw rejectRpc("finalized_boundary_mismatch", rpcMethods.getBlockByNumber);
       }
     }
+    const collectionAttempt = {
+      endpointIndex,
+      completed: false,
+      plannedBlocks: "0",
+      plannedMinutes: 0,
+      verifiedSwaps: 0,
+      swapBlocks: 0,
+      fetchedSwapHeaders: 0,
+      reusedSwapHeaders: 0,
+    };
+    collectionAttempts?.push(collectionAttempt);
     const collected = prepared.plan.phase === "idle"
       ? Object.freeze({ bases: Object.freeze([]), ranges: Object.freeze([]) })
-      : await collectPrepared({ rpc, prepared, configuration, state, signal });
+      : await collectPrepared({ rpc, prepared, configuration, state, signal, collectionAttempt });
+    collectionAttempt.completed = true;
     return Object.freeze({
       result: Object.freeze({
         status: "collected",
