@@ -40,6 +40,24 @@ const githubInvalidResponseDetails = new Set([
   "redirect",
   "release_metadata",
 ]);
+const githubTransportFailureKinds = new Map([
+  ["UND_ERR_CONNECT_TIMEOUT", "timeout"],
+  ["UND_ERR_HEADERS_TIMEOUT", "timeout"],
+  ["ETIMEDOUT", "timeout"],
+  ["ENOTFOUND", "dns"],
+  ["EAI_AGAIN", "dns"],
+  ["ECONNRESET", "connection"],
+  ["ECONNREFUSED", "connection"],
+  ["EPIPE", "connection"],
+  ["ENETUNREACH", "connection"],
+  ["EHOSTUNREACH", "connection"],
+  ["UND_ERR_SOCKET", "connection"],
+  ["ERR_TLS_CERT_ALTNAME_INVALID", "tls"],
+  ["CERT_HAS_EXPIRED", "tls"],
+  ["UNABLE_TO_VERIFY_LEAF_SIGNATURE", "tls"],
+  ["DEPTH_ZERO_SELF_SIGNED_CERT", "tls"],
+  ["SELF_SIGNED_CERT_IN_CHAIN", "tls"],
+]);
 const githubOperations = new Set([
   "create_release",
   "delete_asset",
@@ -49,6 +67,18 @@ const githubOperations = new Set([
   "list_assets",
   "upload_asset",
 ]);
+
+function githubTransportFailureFacts(error) {
+  try {
+    if (error instanceof DOMException && error.name === "TimeoutError") return { kind: "timeout" };
+    const code = error?.cause?.code ?? error?.code;
+    const kind = githubTransportFailureKinds.get(code);
+    if (kind !== undefined) return { kind, code };
+  } catch {
+    // A thrown value with an unreadable property still needs normal retry handling.
+  }
+  return { kind: "unknown" };
+}
 
 function githubStorageErrorMessage(operation, reason, invalidResponseDetail) {
   return `GitHub storage ${operation} failed: ${reason}${invalidResponseDetail === undefined ? "" : ` detail=${invalidResponseDetail}`}.`;
@@ -290,6 +320,7 @@ export class GitHubReleaseStore {
     body,
     headers,
     redirect,
+    redirectHop,
     retryBudget,
     assetWait,
     responseTimeout,
@@ -328,8 +359,15 @@ export class GitHubReleaseStore {
         redirect,
         signal: this.signal ? AbortSignal.any([this.signal, timeout]) : timeout,
       });
-    } catch {
+    } catch (error) {
       this.signal?.throwIfAborted();
+      emitDiagnostic("github_transport_failed", {
+        operation,
+        stage: "response_headers",
+        redirectHop,
+        elapsedMilliseconds: Number((this.#elapsedNow() - sentAt) / nanosecondsPerMillisecond),
+        ...githubTransportFailureFacts(error),
+      });
       const failure = new GitHubStorageError(operation, "transport", { retryable: true });
       // Only this catch observes a failure after handing the POST to the transport.
       throw method === "POST" ? new GitHubPostReconciliationRequired(failure) : failure;
@@ -353,6 +391,7 @@ export class GitHubReleaseStore {
       const response = await this.#fetchResponse(target.href, operation, {
         headers,
         redirect: "manual",
+        redirectHop: redirects,
         retryBudget: operation === "download_asset" && redirects === 0 ? budget : undefined,
         assetWait,
         responseTimeout,

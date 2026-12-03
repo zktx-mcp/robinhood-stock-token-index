@@ -37,7 +37,7 @@ function capture(t) {
 }
 
 // Public Range reads are redirected to a signed object URL; only hosts may appear in diagnostics.
-function store(objectResponse) {
+function store(objectResponse, { elapsedNowImplementation, waitImplementation } = {}) {
   return new GitHubReleaseStore({
     fetchImplementation: async (target) => {
       const url = new URL(target);
@@ -60,6 +60,8 @@ function store(objectResponse) {
     repository: "owner/index",
     token,
     userAgent: "robinhood-token-index",
+    elapsedNowImplementation,
+    waitImplementation,
   });
 }
 
@@ -93,6 +95,50 @@ test("a Range answered with 200 reports status, asset, range and redirect hosts 
   assert.equal(attempt.operation, "download_public");
   assert.equal(attempt.error.reason, "request_rejected");
   assert.equal(attempt.willRetry, false);
+  assertNoSecret(diagnostics.text());
+});
+
+test("GitHub Range transport diagnostics distinguish response timeouts and connection failures safely", async (t) => {
+  const diagnostics = capture(t);
+  const cases = [
+    { error: new DOMException(token, "TimeoutError"), kind: "timeout", elapsed: 30_000 },
+    { error: new TypeError(signature, { cause: { code: "ENOTFOUND", hostname: token } }), kind: "dns", code: "ENOTFOUND", elapsed: 14 },
+    { error: new TypeError(signature, { cause: { code: "ECONNRESET", address: token } }), kind: "connection", code: "ECONNRESET", elapsed: 32 },
+    { error: new TypeError(signature, { cause: { code: token } }), kind: "unknown", elapsed: 6 },
+    { error: Object.defineProperty(new Error(), "cause", { get() { throw new Error(signature); } }), kind: "unknown", elapsed: 4 },
+  ];
+  const waits = [];
+  let now = 0;
+  let objectRequests = 0;
+  const reader = store(() => {
+    const request = objectRequests++;
+    if (request % 2 === 0) {
+      const failure = cases[request / 2];
+      now += failure.elapsed;
+      throw failure.error;
+    }
+    return new Response(bytes.subarray(12, 18), {
+      status: 206, headers: { "content-range": `bytes 12-17/${bytes.byteLength}` },
+    });
+  }, {
+    elapsedNowImplementation: () => BigInt(now) * 1_000_000n,
+    waitImplementation: async (milliseconds) => {
+      waits.push(milliseconds);
+      now += milliseconds;
+    },
+  });
+  for (const _ of cases) {
+    assert.deepEqual(await reader.readMarketDataAsset(identity, { from: 12, until: 18 }), bytes.subarray(12, 18));
+  }
+  const events = diagnostics.events();
+  assert.deepEqual(events.filter(({ event }) => event === "github_transport_failed"), cases.map(({ kind, code, elapsed }) => ({
+    event: "github_transport_failed", operation: "download_public", stage: "response_headers",
+    redirectHop: 1, elapsedMilliseconds: elapsed, kind, ...(code === undefined ? {} : { code }),
+  })));
+  const attempts = events.filter(({ event }) => event === "github_attempt_failed");
+  assert.deepEqual(attempts.map(({ attempt, error, willRetry }) => [attempt, error.reason, willRetry]),
+    cases.map(() => [1, "transport", true]));
+  assert.deepEqual(waits, cases.map(() => 1_000));
   assertNoSecret(diagnostics.text());
 });
 
