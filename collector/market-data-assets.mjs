@@ -7,6 +7,7 @@ const indexReleasePattern = /^market-data-index-s([1-9][0-9]*)$/u;
 const dataAssetPattern = /^data-([0-9a-f]{64})\.bin$/u;
 const indexAssetPattern = /^index-([0-9a-f]{64})\.bin$/u;
 const rootAssetPattern = /^root-s([1-9][0-9]*)-([0-9a-f]{64})\.json\.gz$/u;
+const publicationAssetPattern = /^publication-s([1-9][0-9]*)-([0-9a-f]{64})\.json\.gz$/u;
 export const marketDataPublicationAssetName = "publication.json.gz";
 export const maximumMarketDataAssetBytes = 430_563_600;
 export const maximumMarketDataAssetsPerRelease = 1_000;
@@ -26,6 +27,12 @@ function positiveInteger(value, label) {
 function safePositiveDigits(value) {
   const parsed = Number(value);
   return Number.isSafeInteger(parsed) && parsed > 0;
+}
+
+export function parsePublicationAssetName(name) {
+  const match = name.match(publicationAssetPattern);
+  if (match === null || !safePositiveDigits(match[1])) return null;
+  return { sequence: Number(match[1]), sha256: match[2] };
 }
 
 function dataRelease(value) {
@@ -62,6 +69,7 @@ export function validatePhysicalAssetIdentity(value) {
     || index !== null && value.assetName.match(indexAssetPattern)?.[1] === value.sha256
     || value.releaseTag === "market-data-catalog" && (
       root?.[2] === value.sha256 && safePositiveDigits(root[1])
+      || parsePublicationAssetName(value.assetName)?.sha256 === value.sha256
       || value.assetName === marketDataPublicationAssetName
     );
   if (!valid) throw new Error("Physical asset name and Release family are inconsistent.");

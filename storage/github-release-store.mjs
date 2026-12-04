@@ -2,8 +2,8 @@ import { hrtime } from "node:process";
 import { setTimeout as wait } from "node:timers/promises";
 import { isSha256Hex, sha256Hex } from "../collector/canonical.mjs";
 import {
-  marketDataPublicationAssetName,
   maximumMarketDataAssetsPerRelease,
+  parsePublicationAssetName,
   validateMarketDataReleaseTag,
   validatePhysicalAssetIdentity,
 } from "../collector/market-data-assets.mjs";
@@ -27,6 +27,7 @@ const githubFailureReasons = new Set([
   "immutable_conflict",
   "invalid_response",
   "not_found",
+  "public_catalog_limit",
   "rate_limited",
   "request_rejected",
   "storage_limit",
@@ -263,6 +264,9 @@ export class GitHubReleaseStore {
   #nextMutationAt = 0n;
   #apiRetry = null;
   #isPublicReadView = false;
+  #cleanupView;
+  #forCleanup = false;
+  #publicCatalogDeadline;
 
   constructor({
     repository,
@@ -299,7 +303,8 @@ export class GitHubReleaseStore {
     this.signal = signal;
   }
 
-  publicReadView() {
+  publicReadView({ forCleanup = false } = {}) {
+    if (forCleanup && this.#cleanupView !== undefined) return this.#cleanupView;
     const view = new GitHubReleaseStore({
       repository: this.repository,
       maximumArtifactBytes: this.#maximumArtifactBytes,
@@ -311,6 +316,10 @@ export class GitHubReleaseStore {
       waitImplementation: this.#wait,
     });
     view.#isPublicReadView = true;
+    if (forCleanup) {
+      view.#forCleanup = true;
+      this.#cleanupView = view;
+    }
     return view;
   }
 
@@ -568,12 +577,25 @@ export class GitHubReleaseStore {
     if (this.#token !== undefined) headers.authorization = `Bearer ${this.#token}`;
     const request = async () => {
       const url = `https://api.github.com${path}`;
+      if (this.#publicCatalogDeadline !== undefined
+        && remainingRetryNanoseconds(this.#publicCatalogDeadline, this.#elapsedNow, this.#utcNow) > 0n) {
+        throw new GitHubStorageError(operation, "public_catalog_limit");
+      }
       const response = operation === "download_asset"
         ? await this.#fetchAssetResponse(url, operation, headers, budget)
         : await this.#fetchResponse(url, operation, { method, headers, retryBudget: budget });
-      if (this.#isPublicReadView && operation === "get_release" && path.endsWith("/releases/tags/market-data-catalog")) {
-        const remaining = diagnosticHeaders(response)["x-ratelimit-remaining"];
-        emitDiagnosticOnce("github_public_catalog_rate_limit", { status: response.status, remaining: remaining ?? null });
+      if (operation === "get_release" && path.endsWith("/releases/tags/market-data-catalog")) {
+        if (this.#isPublicReadView) {
+          const remaining = diagnosticHeaders(response)["x-ratelimit-remaining"];
+          emitDiagnosticOnce("github_public_catalog_rate_limit", { status: response.status, remaining: remaining ?? null });
+        } else if (this.#token !== undefined && response.ok) {
+          const rateLimit = diagnosticHeaders(response);
+          emitDiagnosticOnce("github_authenticated_catalog_rate_limit", {
+            status: response.status,
+            limit: rateLimit["x-ratelimit-limit"] ?? null,
+            remaining: rateLimit["x-ratelimit-remaining"] ?? null,
+          });
+        }
       }
       if (allowNotFound && response.status === 404) {
         await response.body?.cancel?.().catch(() => {});
@@ -581,9 +603,19 @@ export class GitHubReleaseStore {
       }
       if (allowDeleted && response.status === 404) {
         await response.body?.cancel?.().catch(() => {});
-        return Buffer.alloc(0);
+        return null;
       }
       if (!response.ok) {
+        const reset = response.headers?.get?.("x-ratelimit-reset") ?? "";
+        if (this.#forCleanup && (response.status === 403 || response.status === 429)
+          && response.headers.get("x-ratelimit-resource") === "core"
+          && response.headers.get("x-ratelimit-limit") === "60"
+          && response.headers.get("x-ratelimit-remaining") === "0" && /^[0-9]+$/u.test(reset)) {
+          const receivedAt = this.#elapsedNow();
+          this.#publicCatalogDeadline = rateLimitDeadline(response, receivedAt, parseRetryAfter(response.headers.get("retry-after"), receivedAt));
+          await response.body?.cancel?.().catch(() => {});
+          throw new GitHubStorageError(operation, "public_catalog_limit");
+        }
         const failure = await this.#httpFailure(response, operation);
         await response.body?.cancel?.().catch(() => {});
         throw failure;
@@ -946,13 +978,14 @@ export class GitHubReleaseStore {
 
   async #deleteAsset(releaseId, asset, budget) {
     this.#requireWriteToken();
-    await this.#apiRequest(`/repos/${this.repository}/releases/assets/${asset.id}`, {
+    const response = await this.#apiRequest(`/repos/${this.repository}/releases/assets/${asset.id}`, {
       operation: "delete_asset",
       method: "DELETE",
       allowDeleted: true,
       maximumBytes: 1_024,
       budget,
     });
+    if (response === null) await this.#confirmAssetAbsent(releaseId, asset.name, budget);
     const assets = this.#assets.get(releaseId);
     if (assets) {
       const index = assets.findIndex((candidate) => candidate.id === asset.id);
@@ -997,12 +1030,12 @@ export class GitHubReleaseStore {
     await this.#deleteAsset(release.id, asset);
   }
 
-  async listMarketDataAssets(releaseTag, { requireFreshRelease = false } = {}) {
+  async listMarketDataAssets(releaseTag, { requireFreshRelease = false, allowMissingRelease = false } = {}) {
     validateMarketDataReleaseTag(releaseTag);
     if (requireFreshRelease) this.#releases.delete(releaseTag);
     const release = await this.#getRelease(releaseTag);
     if (release === null) {
-      if (requireFreshRelease) throw new GitHubStorageError("get_release", "not_found");
+      if (requireFreshRelease && !allowMissingRelease) throw new GitHubStorageError("get_release", "not_found");
       return Object.freeze([]);
     }
     const assets = requireFreshRelease ? await this.#refreshAssets(release.id) : await this.#listAssets(release.id);
@@ -1014,37 +1047,22 @@ export class GitHubReleaseStore {
     })).sort((left, right) => left.assetName.localeCompare(right.assetName)));
   }
 
-  async readMarketDataPublication() {
-    const { release, asset } = await this.#assetByName("market-data-catalog", marketDataPublicationAssetName);
-    if (release === null || asset === null) return Object.freeze({ status: "absent" });
-    if (asset.state === "incomplete") return Object.freeze({ status: "incomplete" });
-    const bytes = this.#token === undefined
-      ? await this.#downloadPublic("market-data-catalog", marketDataPublicationAssetName)
-      : await this.#readAdmittedUploadedAsset(release.id, asset);
-    const sha256 = sha256Hex(bytes);
-    if (bytes.byteLength !== asset.size || asset.digest !== null && asset.digest !== `sha256:${sha256}`) {
-      throw new StoredDataIntegrityError();
-    }
-    return Object.freeze({
-      bytes,
-      identity: Object.freeze({
-        assetName: marketDataPublicationAssetName,
-        bytes: bytes.byteLength,
-        releaseTag: "market-data-catalog",
-        sha256,
-      }),
-      status: "uploaded",
-    });
-  }
-
-  async removeIncompleteMarketDataPublication() {
+  async removeIncompleteMarketDataPublication(assetName) {
     this.#requireWriteToken();
-    const { release, asset } = await this.#assetByName("market-data-catalog", marketDataPublicationAssetName);
+    if (parsePublicationAssetName(assetName) === null) throw new StoredDataIntegrityError();
+    const { release, asset } = await this.#assetByName("market-data-catalog", assetName);
     if (release === null || asset === null) return;
     requireMutableRelease(release, "delete_asset");
     if (asset.state !== "incomplete") throw new StoredDataIntegrityError();
     await this.#deleteAsset(release.id, asset);
-    await this.#confirmAssetAbsent(release.id, marketDataPublicationAssetName);
+    await this.#confirmAssetAbsent(release.id, assetName);
+  }
+
+  async readPublicMarketDataAsset(identity) {
+    validatePhysicalAssetIdentity(identity);
+    const bytes = await this.#downloadPublic(identity.releaseTag, identity.assetName);
+    if (bytes.byteLength !== identity.bytes || sha256Hex(bytes) !== identity.sha256) throw new StoredDataIntegrityError();
+    return bytes;
   }
 
   async readMarketDataAsset(identity, range = null) {

@@ -453,17 +453,19 @@ market-data-index-s<N>
 
 market-data-catalog
   root-s<publicationSequence>-<rootSha256>.json.gz
-  publication.json.gz
+  publication-s<publicationSequence>-<recordSha256>.json.gz
 ```
 
 Data packing is separated by owner month. Base-month indexes and base-state
 indexes are packed in separate steps. Adding another logical member never
 changes the meaning of an existing immutable asset.
 
-`publication.json.gz` is internal mutation authority. It is not selected market
-data. The next root is uploaded last and is the only selection point. An
-interrupted action therefore leaves either the previous complete root or the
-complete next root selected.
+Publication records authorize internal mutations. Readers select market data
+from root assets. The next root is uploaded last and is the only selection
+point. An interrupted action therefore leaves either the previous complete root
+or the complete next root selected. GitHub can retain records for completed
+publications until the public catalog confirms the selected root for cleanup.
+Directory storage uses the single `publication.json.gz` record.
 
 The writer admits only published, non-draft, mutable Release responses. This
 layout cannot operate with immutable Releases because later publications add
@@ -484,9 +486,10 @@ bytes and the regenerated publication record matches exactly.
 
 To resume a pending manual repair before root selection, use the recorded
 asset, PoolId, exact block and UTC bounds, and the same market configuration.
-An incompatible request preserves the pending publication. If the repair's
-next root is already selected and the publication record remains, retrying
-the same repair completes cleanup without another RPC read or publication.
+An incompatible request preserves the pending publication. On GitHub Actions,
+use Re-run on the same workflow run to resume it. Once that repair's root is
+selected, its retained record lets the re-run resume cleanup without another
+RPC read or publication. Dispatch a new run to repair the same range again.
 
 GitHub can expose an unfinished upload as `starter` or `open` and can report a
 non-zero byte count before that upload is complete. The storage adapter

@@ -12,6 +12,7 @@ import {
   abortMarketDataPublication,
   PendingPublicationMismatchError,
   publishMarketDataRecording,
+  readGitHubPublicationState,
   recoverMarketDataPublication,
 } from "./market-data-publication.mjs";
 import { maximumMarketDataAssetBytes } from "./market-data-assets.mjs";
@@ -85,7 +86,14 @@ async function executeDurablePhase(input) {
   const stageDurations = {};
   try {
     const result = await executeDurablePhaseOnce({ ...input, collectionAttempts, stageDurations });
-    emitDiagnostic("phase_finished", { ...facts, collectionAttempts, stageDurations, durationMilliseconds: Date.now() - started, status: result.phase.status });
+    emitDiagnostic("phase_finished", {
+      ...facts,
+      collectionAttempts,
+      stageDurations,
+      durationMilliseconds: Date.now() - started,
+      status: result.phase.status,
+      currentUntil: result.selection?.root.currentUntil.timestamp,
+    });
     return result;
   } catch (error) {
     emitDiagnostic("phase_failed", { ...facts, collectionAttempts, stageDurations, durationMilliseconds: Date.now() - started, error: diagnosticError(error) });
@@ -100,6 +108,7 @@ async function executeDurablePhaseOnce({
   onEndpointFailure,
   pendingPublicationRecord,
   preparation,
+  repairRunId,
   selected,
   signal,
   stageDurations,
@@ -118,6 +127,9 @@ async function executeDurablePhaseOnce({
   }));
   signal?.throwIfAborted();
   const marketDataReader = reader(admittedConfiguration, store);
+  const gitHubState = await readGitHubPublicationState({
+    configuration: admittedConfiguration.configuration, store, maximumBytes: maximumMarketDataAssetBytes,
+  });
   const recording = await measureDiagnosticDuration(stageDurations, "recordingMilliseconds", () => selected === null
     ? buildInitialMarketDataRecording({
       admittedConfiguration,
@@ -129,6 +141,7 @@ async function executeDurablePhaseOnce({
       collectionResult: completed.result,
       marketDataReader,
       pendingPublicationRecord,
+      retainedAssets: gitHubState?.reusableAssets.values(),
       preparedPhase,
       selected,
       store,
@@ -149,9 +162,11 @@ async function executeDurablePhaseOnce({
     published = await publishMarketDataRecording({
       admittedConfiguration,
       includeSelection: preparedPhase.phase === "current",
+      gitHubState,
       maximumBytes: maximumMarketDataAssetBytes,
       previousSelection: selected,
       recording,
+      repairRunId,
       signal,
       stageDurations,
       store,
@@ -306,6 +321,7 @@ export async function runMarketDataRepairOperation({
   onEndpointFailure,
   prepareSharedPhase = prepareSharedCollectionPhase,
   repair,
+  repairRunId = null,
   rpcClients,
   signal,
   store,
@@ -315,6 +331,7 @@ export async function runMarketDataRepairOperation({
     admittedConfiguration,
     maximumBytes: maximumMarketDataAssetBytes,
     repair,
+    repairRunId,
     signal,
     store,
   });
@@ -346,6 +363,7 @@ export async function runMarketDataRepairOperation({
     onEndpointFailure,
     pendingPublicationRecord,
     preparation,
+    repairRunId,
     selected,
     signal,
     store,

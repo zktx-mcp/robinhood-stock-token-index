@@ -559,38 +559,48 @@ function retagPackedAsset(packed, releaseTag) {
   });
 }
 
-async function assignReleaseShards({ family, packedAssets, replayAssets, store, releaseUsage }) {
+async function assignReleaseShards({ family, packedAssets, replayAssets, reusableAssets, store, releaseUsage }) {
+  async function usageFor(releaseTag) {
+    if (!releaseUsage.has(releaseTag)) {
+      releaseUsage.set(releaseTag, { assignedNames: new Set(), existing: await store.listMarketDataAssets(releaseTag) });
+    }
+    return releaseUsage.get(releaseTag);
+  }
   const output = [];
   for (const packed of packedAssets) {
+    const { assetName, bytes, sha256 } = packed.selectedAsset;
+    const replay = replayAssets.get(assetName);
+    const reusable = (reusableAssets.get(assetName) ?? []).filter(({ releaseTag }) => releaseTag.startsWith(family));
+    const candidates = replay === undefined ? reusable : [replay];
+    let placement;
+    for (const identity of candidates) {
+      if (!identity.releaseTag.startsWith(family) || identity.bytes !== bytes || identity.sha256 !== sha256) {
+        throw new Error("A regenerated asset conflicts with pending publication recovery.");
+      }
+      const usage = await usageFor(identity.releaseTag);
+      const existing = usage.existing.find((asset) => asset.assetName === assetName);
+      if (existing === undefined && replay === undefined) continue;
+      const protectedAsset = reusable.some(({ releaseTag }) => releaseTag === identity.releaseTag);
+      if (existing !== undefined && !(existing.state === "incomplete" && replay !== undefined && !protectedAsset)
+        && (existing.state !== "uploaded" || existing.bytes !== bytes || existing.sha256 !== null && existing.sha256 !== sha256)) {
+        throw new Error("A regenerated asset conflicts with pending publication recovery.");
+      }
+      if (existing === undefined) usage.assignedNames.add(assetName);
+      placement = identity.releaseTag;
+      break;
+    }
+    if (placement !== undefined) {
+      output.push(retagPackedAsset(packed, placement));
+      continue;
+    }
     let shard = 1;
     while (true) {
       const releaseTag = `${family}${shard}`;
-      if (!releaseUsage.has(releaseTag)) {
-        releaseUsage.set(releaseTag, {
-          assignedNames: new Set(),
-          existing: await store.listMarketDataAssets(releaseTag),
-        });
-      }
-      const usage = releaseUsage.get(releaseTag);
-      const existingAsset = usage.existing.find((asset) => asset.assetName === packed.selectedAsset.assetName);
-      if (existingAsset !== undefined) {
-        const replay = replayAssets.get(`${releaseTag}:${packed.selectedAsset.assetName}`);
-        if (
-          replay === undefined
-          || replay.bytes !== packed.selectedAsset.bytes
-          || replay.sha256 !== packed.selectedAsset.sha256
-          || existingAsset.state !== "incomplete" && (
-            existingAsset.state !== "uploaded"
-            || existingAsset.bytes !== replay.bytes
-            || existingAsset.sha256 !== null && existingAsset.sha256 !== replay.sha256
-          )
-        ) throw new Error("A regenerated asset conflicts with pending publication recovery.");
-        output.push(retagPackedAsset(packed, releaseTag));
-        break;
-      }
-      if (usage.assignedNames.has(packed.selectedAsset.assetName)) throw new Error("A packed asset is duplicated.");
+      const usage = await usageFor(releaseTag);
+      if (usage.existing.some((asset) => asset.assetName === assetName)) throw new Error("A regenerated asset conflicts with pending publication recovery.");
+      if (usage.assignedNames.has(assetName)) throw new Error("A packed asset is duplicated.");
       if (usage.existing.length + usage.assignedNames.size < maximumMarketDataAssetsPerRelease) {
-        usage.assignedNames.add(packed.selectedAsset.assetName);
+        usage.assignedNames.add(assetName);
         output.push(retagPackedAsset(packed, releaseTag));
         break;
       }
@@ -600,7 +610,7 @@ async function assignReleaseShards({ family, packedAssets, replayAssets, store, 
   return output;
 }
 
-async function packDataMembersByMonth({ membersByMonth, replayAssets, store, releaseUsage }) {
+async function packDataMembersByMonth({ membersByMonth, replayAssets, reusableAssets, store, releaseUsage }) {
   const output = [];
   for (const [month, members] of [...membersByMonth].sort(([left], [right]) => left.localeCompare(right))) {
     const provisional = packLogicalMembers({
@@ -613,6 +623,7 @@ async function packDataMembersByMonth({ membersByMonth, replayAssets, store, rel
       family: `market-data-${month}-s`,
       packedAssets: provisional,
       replayAssets,
+      reusableAssets,
       releaseUsage,
       store,
     }));
@@ -620,7 +631,7 @@ async function packDataMembersByMonth({ membersByMonth, replayAssets, store, rel
   return output;
 }
 
-async function packIndexMembers({ members, replayAssets, store, releaseUsage }) {
+async function packIndexMembers({ members, replayAssets, reusableAssets, store, releaseUsage }) {
   if (members.length === 0) return [];
   const provisional = packLogicalMembers({
     assetNamePrefix: "index",
@@ -632,6 +643,7 @@ async function packIndexMembers({ members, replayAssets, store, releaseUsage }) 
     family: "market-data-index-s",
     packedAssets: provisional,
     replayAssets,
+    reusableAssets,
     releaseUsage,
     store,
   });
@@ -649,6 +661,7 @@ export async function buildNextMarketDataRecording({
   collectionResult,
   marketDataReader,
   pendingPublicationRecord = null,
+  retainedAssets = [],
   preparedPhase,
   selected,
   store,
@@ -660,9 +673,18 @@ export async function buildNextMarketDataRecording({
   }
   const stateValues = new Map(Object.entries(selected.baseStates));
   const replayAssets = new Map((pendingPublicationRecord?.newAssets ?? []).map((identity) => [
-    `${identity.releaseTag}:${identity.assetName}`,
+    identity.assetName,
     identity,
   ]));
+  const reusableAssets = new Map();
+  for (const identity of retainedAssets) {
+    const group = reusableAssets.get(identity.assetName) ?? [];
+    group.push(identity);
+    reusableAssets.set(identity.assetName, group);
+  }
+  for (const group of reusableAssets.values()) {
+    group.sort((left, right) => left.releaseTag.localeCompare(right.releaseTag, "en", { numeric: true }));
+  }
   const verifiedCurrentFiles = collectionResult.phase === "current" && pendingPublicationRecord === null
     ? selected.verifiedCurrentFiles
     : undefined;
@@ -886,7 +908,7 @@ export async function buildNextMarketDataRecording({
   }
 
   const releaseUsage = new Map();
-  const dataAssets = await packDataMembersByMonth({ membersByMonth: dataMembersByMonth, releaseUsage, replayAssets, store });
+  const dataAssets = await packDataMembersByMonth({ membersByMonth: dataMembersByMonth, releaseUsage, replayAssets, reusableAssets, store });
   const dataReferences = referenceByLogicalId(dataAssets);
   const monthMembers = [];
   for (const [key, candidate] of nextMonthValues) {
@@ -916,7 +938,7 @@ export async function buildNextMarketDataRecording({
     }
   }
 
-  const monthAssets = await packIndexMembers({ members: monthMembers, releaseUsage, replayAssets, store });
+  const monthAssets = await packIndexMembers({ members: monthMembers, releaseUsage, replayAssets, reusableAssets, store });
   const monthReferences = referenceByLogicalId(monthAssets);
   const stateMembers = [];
   const nextStateValues = new Map();
@@ -949,7 +971,7 @@ export async function buildNextMarketDataRecording({
     if (!sameEncoded(previousReference, encoded)) stateMembers.push(encoded);
   }
 
-  const stateAssets = await packIndexMembers({ members: stateMembers, releaseUsage, replayAssets, store });
+  const stateAssets = await packIndexMembers({ members: stateMembers, releaseUsage, replayAssets, reusableAssets, store });
   const stateReferences = referenceByLogicalId(stateAssets);
   const packedAssets = Object.freeze([...dataAssets, ...monthAssets, ...stateAssets]);
   const logical = logicalTransition({

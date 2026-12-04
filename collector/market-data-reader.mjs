@@ -78,10 +78,10 @@ export function createMarketDataReader({ configuration, store, maximumBytes }) {
           : validateBaseResolutionFile;
     return readMember(root, reference, validator);
   }
-  async function selectedRoot({ requireFreshCatalog = false } = {}) {
+  async function selectedRootIdentity({ requireFreshCatalog = false, catalog } = {}) {
     const candidates = [];
     const sequences = new Set();
-    for (const asset of await releaseAssets("market-data-catalog", requireFreshCatalog)) {
+    for (const asset of catalog ?? await releaseAssets("market-data-catalog", requireFreshCatalog)) {
       const parsed = parseRootAssetName(asset.assetName);
       if (parsed === null || asset.state !== "uploaded") continue;
       if (sequences.has(parsed.publicationSequence)) throw new StoredDataIntegrityError();
@@ -99,7 +99,11 @@ export function createMarketDataReader({ configuration, store, maximumBytes }) {
     }
     if (candidates.length === 0) return null;
     candidates.sort((left, right) => left.sequence - right.sequence);
-    const selected = candidates.at(-1);
+    return candidates.at(-1);
+  }
+  async function selectedRoot(options) {
+    const selected = await selectedRootIdentity(options);
+    if (selected === null) return null;
     const gzipBytes = await store.readMarketDataAsset(selected.identity);
     const root = storedData(() => {
       if (gzipBytes.byteLength !== selected.identity.bytes || sha256Hex(gzipBytes) !== selected.identity.sha256) throw new StoredDataIntegrityError();
@@ -159,5 +163,5 @@ export function createMarketDataReader({ configuration, store, maximumBytes }) {
     if (reference?.logicalId !== baseResolutionLogicalId(baseCurrencyAddress, resolution, month)) throw new StoredDataIntegrityError();
     return { status: "read", root: selected.identity, month: owner.reference, files: [await baseResolution(selected, reference)] };
   }
-  return Object.freeze({ baseDay, baseMonth, baseResolution, baseState, readLogicalMember, readResolution, selectedRoot, selection });
+  return Object.freeze({ baseDay, baseMonth, baseResolution, baseState, readLogicalMember, readResolution, selectedRoot, selectedRootIdentity, selection });
 }

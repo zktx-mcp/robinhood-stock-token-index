@@ -218,6 +218,7 @@ export async function runCommand(options, admittedConfiguration, {
     admittedConfiguration,
     onEndpointFailure,
     repair: repairInput(options),
+    repairRunId: options.store === "github" && environment.GITHUB_ACTIONS === "true" ? environment.GITHUB_RUN_ID : null,
     rpcClients,
     signal,
     store,
