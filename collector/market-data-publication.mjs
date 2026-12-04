@@ -1,4 +1,5 @@
 import { canonicalBytes, decodeArtifact, encodeArtifact, sha256Hex } from "./canonical.mjs";
+import { measureDiagnosticDuration } from "./diagnostics.mjs";
 import {
   applyAssetMembershipTransition,
   marketDataPublicationAssetName,
@@ -511,37 +512,41 @@ export async function abortMarketDataPublication({ admittedConfiguration, store,
 }
 
 export async function publishMarketDataRecording({
-  admittedConfiguration, store, maximumBytes, previousSelection = null, recording, signal, includeSelection = false,
+  admittedConfiguration, store, maximumBytes, previousSelection = null, recording, signal, includeSelection = false, stageDurations,
 }) {
   throwIfCancelled(signal);
-  const pending = await store.readMarketDataPublication();
-  const previousSelected = await selectedRoot(admittedConfiguration.configuration, store, maximumBytes);
-  if (
-    recording.publicationRecord.configurationSha256 !== admittedConfiguration.sha256
-    || recording.publicationRecord.previousRoot === null && previousSelected !== null
-    || recording.publicationRecord.previousRoot !== null && (
-      previousSelected === null
-      || !sameIdentity(recording.publicationRecord.previousRoot, previousSelected.identity)
-      || !sameValue(recording.publicationRecord.previousAssets, previousSelected.root.assets)
-    )
-  ) throw new StoredDataIntegrityError();
-  if (previousSelection !== null && !sameIdentity(previousSelection.identity, previousSelected?.identity)) throw new StoredDataIntegrityError();
-  validatePublicationEquation(recording.publicationRecord, recording.root, admittedConfiguration.configuration);
-  await validateLocalSelectionTransition({ admittedConfiguration, maximumBytes, previousSelected, previousSelection, recording, store });
-  throwIfCancelled(signal);
-  const publicationIdentity = publicationRecordAssetIdentity(recording.encodedPublicationRecord.gzipBytes);
-  if (pending.status === "incomplete") throw new Error("Incomplete pending publication must be recovered before collection.");
-  if (pending.status === "uploaded") {
-    const pendingRecord = decodePublication(pending.bytes, maximumBytes);
+  const configuration = admittedConfiguration.configuration;
+  const { pending, publicationIdentity } = await measureDiagnosticDuration(stageDurations, "prewriteVerificationMilliseconds", async () => {
+    const pending = await store.readMarketDataPublication();
+    const previousSelected = await selectedRoot(configuration, store, maximumBytes);
     if (
-      !sameIdentity(pending.identity, publicationIdentity)
-      || !pending.bytes.equals(recording.encodedPublicationRecord.gzipBytes)
-      || !sameValue(pendingRecord, recording.publicationRecord)
-    ) {
-      throw new PendingPublicationMismatchError();
-    }
-  } else if (pending.status !== "absent") throw new StoredDataIntegrityError();
-  await validateExactStorageMutation({ pending, recording, store });
+      recording.publicationRecord.configurationSha256 !== admittedConfiguration.sha256
+      || recording.publicationRecord.previousRoot === null && previousSelected !== null
+      || recording.publicationRecord.previousRoot !== null && (
+        previousSelected === null
+        || !sameIdentity(recording.publicationRecord.previousRoot, previousSelected.identity)
+        || !sameValue(recording.publicationRecord.previousAssets, previousSelected.root.assets)
+      )
+    ) throw new StoredDataIntegrityError();
+    if (previousSelection !== null && !sameIdentity(previousSelection.identity, previousSelected?.identity)) throw new StoredDataIntegrityError();
+    validatePublicationEquation(recording.publicationRecord, recording.root, configuration);
+    await validateLocalSelectionTransition({ admittedConfiguration, maximumBytes, previousSelected, previousSelection, recording, store });
+    throwIfCancelled(signal);
+    const publicationIdentity = publicationRecordAssetIdentity(recording.encodedPublicationRecord.gzipBytes);
+    if (pending.status === "incomplete") throw new Error("Incomplete pending publication must be recovered before collection.");
+    if (pending.status === "uploaded") {
+      const pendingRecord = decodePublication(pending.bytes, maximumBytes);
+      if (
+        !sameIdentity(pending.identity, publicationIdentity)
+        || !pending.bytes.equals(recording.encodedPublicationRecord.gzipBytes)
+        || !sameValue(pendingRecord, recording.publicationRecord)
+      ) {
+        throw new PendingPublicationMismatchError();
+      }
+    } else if (pending.status !== "absent") throw new StoredDataIntegrityError();
+    await validateExactStorageMutation({ pending, recording, store });
+    return { pending, publicationIdentity };
+  });
   throwIfCancelled(signal);
   if (pending.status === "absent") {
     await store.writeMarketDataAsset(publicationIdentity, recording.encodedPublicationRecord.gzipBytes);
@@ -557,9 +562,8 @@ export async function publishMarketDataRecording({
   await store.writeMarketDataAsset(recording.publicationRecord.nextRoot, recording.encodedRoot.gzipBytes);
 
   throwIfCancelled(signal);
-  const configuration = admittedConfiguration.configuration;
   const publicArchive = reader(configuration, store.publicReadView(), maximumBytes);
-  const selected = await verifyRemoteSelectionTransition({
+  const selected = await measureDiagnosticDuration(stageDurations, "publicVerificationMilliseconds", async () => verifyRemoteSelectionTransition({
     configuration,
     expectedRoot: recording.root,
     maximumBytes,
@@ -567,7 +571,7 @@ export async function publishMarketDataRecording({
     previousAssets: recording.publicationRecord.previousAssets,
     rootValue: await publicArchive.selectedRoot({ requireFreshCatalog: true }),
     store,
-  });
+  }));
   await removeAll(store, recording.publicationRecord.supersededAssets, { allowIncomplete: true }, signal);
   throwIfCancelled(signal);
   await store.removeMarketDataAsset(publicationIdentity);

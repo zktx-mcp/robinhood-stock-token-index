@@ -9,6 +9,7 @@ import { StoredDataIntegrityError } from "../storage/storage-error.mjs";
 let sink = null;
 let describeCommandError;
 const counters = new Map();
+const emittedOnce = new Set();
 const systemErrors = getSystemErrorMap();
 
 export function setDiagnosticSink(next, describeError) {
@@ -16,6 +17,7 @@ export function setDiagnosticSink(next, describeError) {
   sink = next;
   describeCommandError = next === null ? undefined : describeError;
   counters.clear();
+  emittedOnce.clear();
 }
 
 export function emitDiagnostic(event, fields = {}) {
@@ -24,6 +26,22 @@ export function emitDiagnostic(event, fields = {}) {
     sink(`market_data_diagnostic ${JSON.stringify({ event, ...fields })}\n`);
   } catch {
     // Diagnostics cannot change the operation result.
+  }
+}
+
+export function emitDiagnosticOnce(event, fields) {
+  if (sink === null || emittedOnce.has(event)) return;
+  emittedOnce.add(event);
+  emitDiagnostic(event, fields);
+}
+
+export async function measureDiagnosticDuration(durations, key, action) {
+  if (sink === null || durations === undefined) return action();
+  const start = performance.now();
+  try {
+    return await action();
+  } finally {
+    durations[key] = Math.round(performance.now() - start);
   }
 }
 

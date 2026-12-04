@@ -589,6 +589,13 @@ test("public root verification protects the publication record during publish an
       const github = new FakeGitHub();
       const catalogTag = "market-data-catalog";
       const publicReads = [];
+      const events = [];
+      const capture = (line) => events.push(JSON.parse(line.slice("market_data_diagnostic ".length)));
+      setDiagnosticSink(capture);
+      t.after(() => setDiagnosticSink(null));
+      let elapsed = 0;
+      t.mock.method(performance, "now", () => elapsed);
+      let publicCatalogReads = 0;
       let nextRoot;
       let fault;
       const makeStore = () => new GitHubReleaseStore({
@@ -602,17 +609,25 @@ test("public root verification protects the publication record during publish an
             assert.equal(authenticated, false);
             const name = url.pathname.split("/").at(-1);
             publicReads.push(name);
-            if (fault === "root unavailable" && name === nextRoot) return new Response(null, { status: 404 });
+            if (fault === "root unavailable" && name === nextRoot) {
+              elapsed += 37;
+              return new Response(null, { status: 404 });
+            }
             const range = headers.get("range");
             if (range === null) return response;
+            elapsed += 1;
             const [, from, until] = range.match(/^bytes=(\d+)-(\d+)$/u).map(Number);
             const bytes = Buffer.from(await response.arrayBuffer());
             return new Response(bytes.subarray(from, until + 1), {
               status: 206, headers: { "content-range": `bytes ${from}-${until}/${bytes.byteLength}` },
             });
           }
-          if (fault === "public catalog unavailable" && !authenticated && url.pathname.endsWith(`/tags/${catalogTag}`)) {
-            return new Response(null, { status: 404 });
+          if (!authenticated && url.pathname.endsWith(`/tags/${catalogTag}`)) {
+            if (fault === "public catalog unavailable") return new Response(null, { status: 404 });
+            const responseHeaders = new Headers(response.headers);
+            responseHeaders.set("x-ratelimit-remaining", String(59 - publicCatalogReads++));
+            responseHeaders.set("x-fixture-private", "do-not-log-this-header");
+            return new Response(response.body, { headers: responseHeaders, status: response.status });
           }
           const catalogId = github.releases.get(catalogTag)?.id;
           if (url.pathname === `/repos/owner/index/releases/${catalogId}/assets`
@@ -623,9 +638,25 @@ test("public root verification protects the publication record during publish an
         },
       });
       const store = makeStore();
+      const initialRpc = makeRpc(45, { logs: [swap(base)] });
+      const getLogs = initialRpc.getLogs.bind(initialRpc);
+      initialRpc.getLogs = async (range) => {
+        elapsed += 17;
+        return getLogs(range);
+      };
       await runMarketDataCollectOperation({
-        admittedConfiguration, store, rpcClients: [makeRpc(45, { logs: [swap(base)] })],
+        admittedConfiguration, store, rpcClients: [initialRpc],
       });
+      assert.ok(publicCatalogReads > 1);
+      assert.deepEqual(events.filter(({ event }) => event === "github_public_catalog_rate_limit"), [
+        { event: "github_public_catalog_rate_limit", status: 200, remaining: "59" },
+      ]);
+      for (const { stageDurations } of events.filter(({ event, status }) => event === "phase_finished" && status === "published")) {
+        assert.equal(stageDurations.collectionMilliseconds, 17);
+        assert.ok(Number.isInteger(stageDurations.recordingMilliseconds));
+        assert.ok(Number.isInteger(stageDurations.prewriteVerificationMilliseconds));
+        assert.ok(stageDurations.publicVerificationMilliseconds > 0);
+      }
       const makeReader = (store) => createMarketDataReader({ configuration, maximumBytes, store });
       const previous = await makeReader(store).selection();
       const mutationCount = () => github.requests.filter(({ method }) => method === "POST" || method === "DELETE").length;
@@ -643,6 +674,10 @@ test("public root verification protects the publication record during publish an
       const repairRpc = makeRpc(45, { logs: [swap(base, { quoteAmountRaw: 2_000_000n })] });
       await assert.rejects(runMarketDataRepairOperation({ admittedConfiguration, store, repair, rpcClients: [repairRpc] }),
         failure === "root unavailable" ? { reason: "not_found" } : /Interrupted after root upload/u);
+      if (failure === "root unavailable") {
+        const failedPhase = events.find(({ event }) => event === "phase_failed");
+        assert.equal(failedPhase.stageDurations.publicVerificationMilliseconds, 37);
+      }
       assert.equal(deleteCount(), deletesBefore);
       const pending = await store.readMarketDataPublication();
       assert.equal(pending.status, "uploaded");
@@ -653,8 +688,15 @@ test("public root verification protects the publication record during publish an
       const recoveryStore = makeStore();
       const blockedRpc = makeRpc(50);
       blockedRpc.verifyChain = () => assert.fail("Unresolved publication must stop before RPC preparation.");
+      events.length = 0;
+      setDiagnosticSink(capture);
       await assert.rejects(runMarketDataCollectOperation({ admittedConfiguration, store: recoveryStore, rpcClients: [blockedRpc] }),
         failure.includes("unavailable") ? { reason: "not_found" } : { name: "StoredDataIntegrityError" });
+      if (failure === "public catalog unavailable") {
+        assert.deepEqual(events.filter(({ event }) => event === "github_public_catalog_rate_limit"), [
+          { event: "github_public_catalog_rate_limit", status: 404, remaining: null },
+        ]);
+      }
       assert.equal(mutationCount(), mutationsBefore);
       assert.deepEqual(assets().map(({ name, digest }) => [name, digest]), before);
       assert.deepEqual((await recoveryStore.readMarketDataPublication()).bytes, pending.bytes);

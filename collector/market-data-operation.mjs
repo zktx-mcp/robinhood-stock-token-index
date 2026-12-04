@@ -15,7 +15,7 @@ import {
   recoverMarketDataPublication,
 } from "./market-data-publication.mjs";
 import { maximumMarketDataAssetBytes } from "./market-data-assets.mjs";
-import { diagnosticError, emitDiagnostic } from "./diagnostics.mjs";
+import { diagnosticError, emitDiagnostic, measureDiagnosticDuration } from "./diagnostics.mjs";
 import { standardCollectPhaseLimit } from "./index-profile.mjs";
 
 function sameValue(left, right) {
@@ -82,12 +82,13 @@ async function executeDurablePhase(input) {
   };
   emitDiagnostic("phase_started", facts);
   const collectionAttempts = [];
+  const stageDurations = {};
   try {
-    const result = await executeDurablePhaseOnce({ ...input, collectionAttempts });
-    emitDiagnostic("phase_finished", { ...facts, collectionAttempts, durationMilliseconds: Date.now() - started, status: result.phase.status });
+    const result = await executeDurablePhaseOnce({ ...input, collectionAttempts, stageDurations });
+    emitDiagnostic("phase_finished", { ...facts, collectionAttempts, stageDurations, durationMilliseconds: Date.now() - started, status: result.phase.status });
     return result;
   } catch (error) {
-    emitDiagnostic("phase_failed", { ...facts, collectionAttempts, durationMilliseconds: Date.now() - started, error: diagnosticError(error) });
+    emitDiagnostic("phase_failed", { ...facts, collectionAttempts, stageDurations, durationMilliseconds: Date.now() - started, error: diagnosticError(error) });
     throw error;
   }
 }
@@ -101,28 +102,29 @@ async function executeDurablePhaseOnce({
   preparation,
   selected,
   signal,
+  stageDurations,
   store,
 }) {
   signal?.throwIfAborted();
   const { preparedPhase } = preparation;
   if (preparedPhase.phase === "idle") return { phase: Object.freeze({ phase: "idle", status: "idle" }) };
-  const completed = await executeSharedPhase({
+  const completed = await measureDiagnosticDuration(stageDurations, "collectionMilliseconds", () => executeSharedPhase({
     admittedConfiguration,
     collectionAttempts,
     onEndpointFailure,
     preparation,
     signal,
     state: selected?.projection ?? null,
-  });
+  }));
   signal?.throwIfAborted();
   const marketDataReader = reader(admittedConfiguration, store);
-  const recording = selected === null
+  const recording = await measureDiagnosticDuration(stageDurations, "recordingMilliseconds", () => selected === null
     ? buildInitialMarketDataRecording({
       admittedConfiguration,
       collectionResult: completed.result,
       preparedPhase,
     })
-    : await buildNextMarketDataRecording({
+    : buildNextMarketDataRecording({
       admittedConfiguration,
       collectionResult: completed.result,
       marketDataReader,
@@ -130,7 +132,7 @@ async function executeDurablePhaseOnce({
       preparedPhase,
       selected,
       store,
-    });
+    }));
   signal?.throwIfAborted();
   let published;
   try {
@@ -151,6 +153,7 @@ async function executeDurablePhaseOnce({
       previousSelection: selected,
       recording,
       signal,
+      stageDurations,
       store,
     });
   } catch (error) {

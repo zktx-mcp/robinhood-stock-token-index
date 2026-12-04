@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { encodeArtifact } from "../collector/canonical.mjs";
+import { setDiagnosticSink } from "../collector/diagnostics.mjs";
 import {
   decodeRobinhoodFixtureConfiguration,
   loadRobinhoodFixtureConfiguration,
@@ -297,6 +298,49 @@ test("root-last publication records and reads one complete clean launch", async 
     root: recording.publicationRecord.nextRoot,
     status: "verified",
   });
+});
+
+test("prewrite timing includes the asset listing check on success and failure", async (t) => {
+  const { admittedConfiguration, recording } = await initialRecording();
+  for (const fail of [false, true]) {
+    await t.test(fail ? "listing fails" : "listing succeeds", async (t) => {
+      const root = await mkdtemp(join(tmpdir(), "market-data-prewrite-timing-"));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      setDiagnosticSink(() => {});
+      t.after(() => setDiagnosticSink(null));
+      let elapsed = 0;
+      t.mock.method(performance, "now", () => elapsed);
+      const maximumBytes = 10_000_000;
+      const store = new DirectoryStore({ root, maximumArtifactBytes: maximumBytes });
+      const assetTag = recording.publicationRecord.newAssets[0].releaseTag;
+      const list = store.listMarketDataAssets.bind(store);
+      const write = store.writeMarketDataAsset.bind(store);
+      const failure = new Error("Fixture asset listing failed.");
+      t.mock.method(store, "listMarketDataAssets", async (tag, ...options) => {
+        if (tag === assetTag && elapsed === 0) {
+          elapsed += 600;
+          if (fail) throw failure;
+        }
+        return list(tag, ...options);
+      });
+      const writes = t.mock.method(store, "writeMarketDataAsset", async (...args) => {
+        elapsed += 40;
+        return write(...args);
+      });
+      const deletes = t.mock.method(store, "removeMarketDataAsset");
+      const stageDurations = {};
+      const publication = publishMarketDataRecording({ admittedConfiguration, maximumBytes, recording, stageDurations, store });
+      if (fail) {
+        await assert.rejects(publication, (error) => error === failure);
+        assert.equal(writes.mock.callCount(), 0);
+        assert.equal(deletes.mock.callCount(), 0);
+      } else {
+        assert.deepEqual(await publication, { root: recording.publicationRecord.nextRoot, status: "published" });
+        assert.ok(elapsed > 600);
+      }
+      assert.equal(stageDurations.prewriteVerificationMilliseconds, 600);
+    });
+  }
 });
 
 test("stored same-block trade counts are checked on canonical and exact derived reads", async (t) => {
