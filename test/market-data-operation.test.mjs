@@ -724,9 +724,9 @@ test("public root verification protects the publication record during publish an
   }
 });
 
-test("the next current phase reloads the root and independently reads state before publication", async (t) => {
-  for (const corruptState of [false, true]) {
-    await t.test(corruptState ? "corrupted state" : "unchanged state", async (t) => {
+test("the next current phase reuses recording inputs and independently verifies them before publication", async (t) => {
+  for (const corruption of [null, "state", "day"]) {
+    await t.test(corruption === null ? "intact members" : `corrupted ${corruption}`, async (t) => {
       const { admittedConfiguration, store, makeReader, makeRpc } = await operationFixture(t);
       const collect = (rpc) => runMarketDataCollectOperation({ admittedConfiguration, rpcClients: [rpc], store });
       await collect(makeRpc(30));
@@ -742,8 +742,15 @@ test("the next current phase reloads the root and independently reads state befo
       let finishedPhases = 0;
       let preparingNext = false;
       let stateReference;
+      let monthReference;
+      let dayReference;
       let writtenRoot;
       let corruptedReads = 0;
+      let monthReadsBeforeWrite = 0;
+      let dayReadsBeforeWrite = 0;
+      let nextWriteStarted = false;
+      const matches = (reference, identity, range) => reference !== undefined && range != null
+        && identity.sha256 === reference.assetSha256 && range.from === reference.from && range.until === reference.until;
       rpc.verifyChain = (...args) => {
         preparingNext = false;
         return verifyChain(...args);
@@ -754,15 +761,24 @@ test("the next current phase reloads the root and independently reads state befo
           if (range != null) rangesBetweenPhases += 1;
           else if (identity.assetName.startsWith("root-s")) rootsBetweenPhases.push(identity.assetName);
         }
-        if (corruptState && finishedPhases === 1 && identity.sha256 === stateReference.assetSha256
-          && range?.from === stateReference.from && range.until === stateReference.until) {
-          corruptedReads += 1;
-          return Buffer.alloc(bytes.length);
+        if (finishedPhases === 0) {
+          if (matches(stateReference, identity, range)) monthReference = decodeArtifact(bytes, maximumBytes).value.months[0];
+          if (matches(monthReference, identity, range)) dayReference = decodeArtifact(bytes, maximumBytes).value.days[0];
+        }
+        if (finishedPhases === 1 && !nextWriteStarted) {
+          if (matches(monthReference, identity, range)) monthReadsBeforeWrite += 1;
+          if (matches(dayReference, identity, range)) dayReadsBeforeWrite += 1;
+          if ((corruption === "state" && matches(stateReference, identity, range))
+            || (corruption === "day" && matches(dayReference, identity, range))) {
+            corruptedReads += 1;
+            return Buffer.alloc(bytes.length);
+          }
         }
         return bytes;
       };
       store.writeMarketDataAsset = async (identity, bytes) => {
-        if (corruptState) assert.equal(finishedPhases, 0, "The next phase must stop before writing.");
+        if (corruption !== null) assert.equal(finishedPhases, 0, "The next phase must stop before writing.");
+        if (finishedPhases === 1) nextWriteStarted = true;
         if (identity.assetName.startsWith(`root-s${nextSequence}-`)) {
           stateReference = Object.values(decodeArtifact(bytes, maximumBytes).value.baseCurrencies)[0];
           writtenRoot = identity;
@@ -770,20 +786,24 @@ test("the next current phase reloads the root and independently reads state befo
         return write(identity, bytes);
       };
       store.removeMarketDataAsset = async (identity, options) => {
-        if (corruptState) assert.equal(finishedPhases, 0, "The next phase must stop before deleting.");
+        if (corruption !== null) assert.equal(finishedPhases, 0, "The next phase must stop before deleting.");
         await remove(identity, options);
         if (identity.assetName === "publication.json.gz") {
           finishedPhases += 1;
           preparingNext = true;
         }
       };
-      if (corruptState) {
+      if (corruption !== null) {
         await assert.rejects(collect(rpc), { name: "StoredDataIntegrityError" });
         assert.equal(corruptedReads, 1);
         assert.equal(rpc.logRequests.length, 2);
         assert.deepEqual((await makeReader().selectedRoot()).identity, writtenRoot);
       } else {
         assert.equal((await collect(rpc)).phases.filter(({ status }) => status === "published").length, 3);
+      }
+      if (corruption !== "state") {
+        assert.equal(monthReadsBeforeWrite, 1);
+        assert.equal(dayReadsBeforeWrite, 1);
       }
       assert.equal(rangesBetweenPhases, 0);
       assert.ok(rootsBetweenPhases.includes(writtenRoot.assetName));

@@ -28,7 +28,7 @@ import {
   validateSelectionStateProjection,
 } from "./market-data-selection.mjs";
 import { StoredDataIntegrityError } from "../storage/storage-error.mjs";
-import { parseMarketDataLogicalId } from "./market-data-file-identity.mjs";
+import { baseDayLogicalId, baseMonthLogicalId, parseMarketDataLogicalId } from "./market-data-file-identity.mjs";
 import { verifyMarketDataMonths } from "./market-data-verifier.mjs";
 import { validateSharedCollectionRepair } from "./shared-collection-plan.mjs";
 
@@ -159,7 +159,9 @@ async function optionalRoot(configuration, store, maximumBytes, identity) {
   }
 }
 
-async function verifyRemoteSelectionTransition({ configuration, maximumBytes, nextRoot, previousAssets, store, rootValue, expectedRoot }) {
+async function verifyRemoteSelectionTransition({
+  configuration, maximumBytes, nextRoot, previousAssets, store, rootValue, expectedRoot, includeSelection = false,
+}) {
   if (rootValue === null || !sameIdentity(rootValue.identity, nextRoot)
     || expectedRoot !== undefined && !sameValue(rootValue.root, expectedRoot)) throw new StoredDataIntegrityError();
   const marketDataReader = reader(configuration, store, maximumBytes);
@@ -167,7 +169,7 @@ async function verifyRemoteSelectionTransition({ configuration, maximumBytes, ne
   const statesByLogicalId = new Map(Object.entries(selected.root.baseCurrencies).map(([address, reference]) => (
     [reference.logicalId, { reference, value: selected.baseStates[address] }]
   )));
-  await validateMarketDataSelectionClosure({
+  const { references, values } = await validateMarketDataSelectionClosure({
     changedLogicalIds: changedLogicalIds(previousAssets, selected.root.assets),
     configuration,
     readLogicalFile: (reference) => {
@@ -177,7 +179,17 @@ async function verifyRemoteSelectionTransition({ configuration, maximumBytes, ne
     },
     root: selected.root,
   });
-  return selected;
+  if (!includeSelection) return selected;
+  const day = selected.root.currentUntil.timestamp.slice(0, 10);
+  const month = day.slice(0, 7);
+  const verifiedCurrentFiles = new Map();
+  for (const address of Object.keys(selected.baseStates)) {
+    for (const logicalId of [baseDayLogicalId(address, day), baseMonthLogicalId(address, month)]) {
+      const reference = references.get(logicalId);
+      if (reference !== undefined) verifiedCurrentFiles.set(logicalId, Object.freeze({ reference, value: values.get(logicalId) }));
+    }
+  }
+  return Object.freeze({ ...selected, verifiedCurrentFiles });
 }
 
 async function validateLocalSelectionTransition({ admittedConfiguration, maximumBytes, previousSelected, previousSelection, recording, store }) {
@@ -566,6 +578,7 @@ export async function publishMarketDataRecording({
   const selected = await measureDiagnosticDuration(stageDurations, "publicVerificationMilliseconds", async () => verifyRemoteSelectionTransition({
     configuration,
     expectedRoot: recording.root,
+    includeSelection,
     maximumBytes,
     nextRoot: recording.publicationRecord.nextRoot,
     previousAssets: recording.publicationRecord.previousAssets,

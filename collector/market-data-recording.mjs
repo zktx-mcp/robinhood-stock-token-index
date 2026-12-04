@@ -663,14 +663,32 @@ export async function buildNextMarketDataRecording({
     `${identity.releaseTag}:${identity.assetName}`,
     identity,
   ]));
+  const verifiedCurrentFiles = collectionResult.phase === "current" && pendingPublicationRecord === null
+    ? selected.verifiedCurrentFiles
+    : undefined;
+  const { currentUntil } = selected.root;
+  // Advancing coverage replaces the day and its owner month. Publication re-reads both originals.
+  const advancingBases = verifiedCurrentFiles === undefined ? undefined : new Set(collectionResult.bases
+    .filter(({ kind, coverage }) => kind === "current" && coverage.fromTimestamp === currentUntil.timestamp
+      && coverage.fromBlock === currentUntil.blockNumber)
+    .map(({ baseCurrencyAddress }) => baseCurrencyAddress));
   const ownerCache = new Map();
   const monthCache = new Map();
   const changedDays = new Map();
   const changedMonths = new Set();
   const verificationMonths = new Set();
+  function verifiedCurrentFile(address, logicalId) {
+    return advancingBases?.has(address) ? verifiedCurrentFiles.get(logicalId) : undefined;
+  }
   async function loadOwner(address, month) {
     const key = `${address}:${month}`;
-    if (!ownerCache.has(key)) ownerCache.set(key, await marketDataReader.baseMonth(selected, address, month));
+    if (!ownerCache.has(key)) {
+      const verified = verifiedCurrentFile(address, baseMonthLogicalId(address, month));
+      const owner = verified !== undefined && selected.baseStates[address]?.months.some((reference) => sameValue(reference, verified.reference))
+        ? verified
+        : await marketDataReader.baseMonth(selected, address, month);
+      ownerCache.set(key, owner);
+    }
     return ownerCache.get(key);
   }
   async function loadMonth(address, month) {
@@ -680,7 +698,10 @@ export async function buildNextMarketDataRecording({
     const days = new Map();
     if (owner !== null) {
       for (const reference of owner.value.days) {
-        const file = await marketDataReader.baseDay(selected, reference);
+        const verified = verifiedCurrentFile(address, reference.logicalId);
+        const file = verified !== undefined && sameValue(reference, verified.reference)
+          ? verified
+          : await marketDataReader.baseDay(selected, reference);
         days.set(file.value.day, file);
       }
     }
